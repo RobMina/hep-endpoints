@@ -44,6 +44,7 @@ import json
 import os
 import shlex
 import ssl
+import sys
 import time
 import urllib.error
 import urllib.request
@@ -500,18 +501,39 @@ class EAFEndpoint:
         return False
 
 
+FINAL = ("completed", "failed", "cancelled")
+
+
 def main(argv=None, endpoint_cls=EAFEndpoint, default_state_dir: Optional[str] = None) -> int:
-    """python -m hependpoints.eaf {server|jobs|stop-idle} [--state-dir D] (needs HEPEP_EAF_TOKEN_FILE).
+    """python -m hependpoints.eaf CMD [ARGS] [--state-dir D] (needs HEPEP_EAF_TOKEN_FILE):
+
+      server | jobs | stop-idle [--wait]    the server, the recorded jobs, stop the server when no job runs
+      whoami                                the hub user of the token
+      submit HANDLE SCRIPT [--minutes M]    run a bash script file as a job (starts a server if needed; queued
+                                            behind a running job); it writes its results under $HEPEP_OUT
+      status HANDLE | cancel HANDLE         one job's state, or cancel it
+      wait HANDLE [--timeout S] [--poll S]  poll until the job ends; exit 0 if it completed
+      fetch HANDLE DEST                     copy the job's output directory to DEST/HANDLE/
+      stop                                  stop the server now (a running job dies with it)
 
     An experiment package reuses this with its own endpoint class and default state dir."""
     import argparse
-    ap = argparse.ArgumentParser(description=main.__doc__)
-    ap.add_argument("cmd", choices=("server", "jobs", "stop-idle"))
+    from dataclasses import asdict
+    ap = argparse.ArgumentParser(description=main.__doc__, formatter_class=argparse.RawDescriptionHelpFormatter)
+    ap.add_argument("cmd", choices=("server", "jobs", "stop-idle", "whoami", "submit", "status", "wait", "fetch",
+                                    "cancel", "stop"))
+    ap.add_argument("args", nargs="*", help="HANDLE [SCRIPT | DEST]")
     ap.add_argument("--state-dir", default=default_state_dir or str(site.state_dir("eaf")))
     ap.add_argument("--workdir", default=None, help="job directories (default: the endpoint's)")
     ap.add_argument("--shared-prefix", default=None, help="shared storage prefix (default: the endpoint's)")
     ap.add_argument("--wait", action="store_true", help="stop-idle: wait for the linger time first (the watcher)")
+    ap.add_argument("--minutes", type=int, default=60, help="submit: wall-time limit of the job")
+    ap.add_argument("--timeout", type=float, default=7200.0, help="wait: give up after this many seconds")
+    ap.add_argument("--poll", type=float, default=15.0, help="wait: seconds between status calls")
     a = ap.parse_args(argv)
+    need = {"submit": 2, "fetch": 2, "status": 1, "wait": 1, "cancel": 1}.get(a.cmd, 0)
+    if len(a.args) != need:
+        ap.error(f"{a.cmd} takes {need} argument(s)")
     kw = {k: v for k, v in (("workdir", a.workdir), ("shared_prefix", a.shared_prefix)) if v}
     ep = endpoint_cls(state_dir=a.state_dir, **kw)
     if a.cmd == "server":
@@ -520,6 +542,32 @@ def main(argv=None, endpoint_cls=EAFEndpoint, default_state_dir: Optional[str] =
     elif a.cmd == "jobs":
         for rec in ep._records():
             print(rec.handle, ep.status(rec.handle).__dict__)
+    elif a.cmd == "whoami":
+        print(ep.hub.user_name())
+    elif a.cmd == "submit":
+        rec = ep.submit(a.args[0], Path(a.args[1]).read_text(), Resources(minutes=a.minutes))
+        print(json.dumps(asdict(rec), indent=1, default=str))
+    elif a.cmd == "status":
+        print(json.dumps(ep.status(a.args[0]).__dict__))
+    elif a.cmd == "wait":
+        t0 = time.monotonic()
+        while True:
+            st = ep.status(a.args[0])
+            if st.state in FINAL or time.monotonic() - t0 > a.timeout:
+                break
+            time.sleep(a.poll)
+        print(json.dumps(st.__dict__))
+        if st.state not in FINAL:
+            print(f"still {st.state} after {a.timeout:g} s; wait again later", file=sys.stderr)
+        return 0 if st.state == "completed" else 1
+    elif a.cmd == "fetch":
+        for f in ep.fetch(a.args[0], Path(a.args[1])):
+            print(f)
+    elif a.cmd == "cancel":
+        print(ep.cancel(a.args[0]))
+    elif a.cmd == "stop":
+        ep.hub.stop()
+        print("stopped")
     elif a.wait:
         try:
             print(time.strftime("%F %T"), "watcher:", "stopped" if ep.wait_and_stop() else "not stopped (work arrived)")
