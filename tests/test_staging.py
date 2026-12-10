@@ -187,9 +187,11 @@ def test_stage_dir_streams_verifies_and_refuses_changed_ready_bytes(tmp_path):
     assert S.stage_dir(ep, "h", "n", str(dest), files, fill) == "have"          # ready: rehashed, not streamed
     assert not [c for c in ep.calls if c[0] == "stream"]
     (dest / "a.bin").write_bytes(b"changed!!!")
-    with pytest.raises(S.StagingError, match="refusing overwrite"):
+    with pytest.raises(EndpointError, match="digest mismatch"):      # the node-side check fails the remote command
         S.stage_dir(ep, "h", "n", str(dest), files, fill)
-    assert (dest / "a.bin").read_bytes() == b"changed!!!"
+    assert (dest / "a.bin").read_bytes() == b"changed!!!" and not [c for c in ep.calls if c[0] == "stream"]
+    with pytest.raises(S.StagingError, match="refusing overwrite"):  # a verifier answering False
+        S.stage_dir(ep, "h", "n", str(dest), files, fill, verify=lambda *a: False)
     (dest / "ready").unlink()
     with pytest.raises(S.StagingError, match="streamed input cache"):
         S.stage_dir(ep, "h", "n", str(dest), files, lambda: None, verify=lambda *a: False)
