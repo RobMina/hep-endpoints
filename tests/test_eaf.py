@@ -337,3 +337,37 @@ def test_cli_stop_idle_with_endpoint_factory(tmp_path, capsys):
     assert main(["stop-idle", "--state-dir", str(tmp_path / "s"), "--workdir", str(tmp_path / "w"),
                  "--shared-prefix", str(tmp_path)], endpoint_cls=factory) == 0
     assert "stopped" in capsys.readouterr().out and hub.srv is None
+
+
+@needs_setsid
+def test_cli_submit_wait_status_fetch(tmp_path, capsys):
+    """The ad-hoc path: a bash script file as a job, waited on and fetched from the command line."""
+    hub = FakeHub()
+
+    def factory(**kw):
+        return EAFEndpoint(hub_client=hub, start_timeout_s=60, poll_s=10, **kw)
+    common = ["--state-dir", str(tmp_path / "s"), "--workdir", str(tmp_path / "w"), "--shared-prefix", str(tmp_path)]
+    script = tmp_path / "job.sh"
+    script.write_text('echo hello; echo \'{"x": 1.5}\' > "$HEPEP_OUT/metrics.json"\n')
+    assert main(["submit", "a1", str(script), "--minutes", "5", *common], endpoint_cls=factory) == 0
+    assert '"handle": "a1"' in capsys.readouterr().out
+    assert main(["wait", "a1", "--poll", "0.1", "--timeout", "30", *common], endpoint_cls=factory) == 0
+    assert '"completed"' in capsys.readouterr().out
+    assert main(["fetch", "a1", str(tmp_path / "got"), *common], endpoint_cls=factory) == 0
+    assert (tmp_path / "got/a1").is_dir() and "metrics.json" in capsys.readouterr().out
+    assert main(["status", "a1", *common], endpoint_cls=factory) == 0
+    assert '"completed"' in capsys.readouterr().out
+
+
+def test_cli_whoami_stop_and_arity(tmp_path, capsys):
+    hub = FakeHub(run=False)
+    hub.start({"imagegpu": "x-40gb"})
+
+    def factory(**kw):
+        return EAFEndpoint(hub_client=hub, **kw)
+    common = ["--state-dir", str(tmp_path / "s"), "--workdir", str(tmp_path / "w"), "--shared-prefix", str(tmp_path)]
+    assert main(["whoami", *common], endpoint_cls=factory) == 0 and capsys.readouterr().out.strip() == "u"
+    assert main(["stop", *common], endpoint_cls=factory) == 0 and hub.srv is None
+    for bad in (["status"], ["submit", "only-handle"], ["whoami", "extra"]):
+        with pytest.raises(SystemExit):
+            main([*bad, *common], endpoint_cls=factory)

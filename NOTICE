@@ -5,6 +5,13 @@ Licensed under the Apache License, Version 2.0 (LICENSE).
 
 The endpoint interface, the Slurm-over-SSH and EAF adapters, the durable submission intents, the source snapshots,
 the artifact bindings and their tests were extracted from mu2e-fastsim-core (commit 27bd922) and generalized to be
-experiment-neutral; that code carries the copyright above. The jobsub_lite adapter was written for this package.
+experiment-neutral; that code carries the copyright above. The point worker, the GPU-request gate, the MCP tool server
+scaffold, the CVMFS single-file fetch, the IRI driver (now client, endpoint and command line), the evaluator kit
+(kit, parameters, capabilities, file handoff, task plugins) and the directory queue were extracted from mu2e-fastsim
+(commits 6bdf5392 and 95dd7490) and generalized the same way. The jobsub_lite adapter was written for this package.
+
+The streamed-input staging layer (hependpoints.staging: the inbox handshake, node-shared cache with holder files, the
+EXIT-trap deletion receipt, the stream driver, channel slots and the wait budget) and its tests were extracted from
+mu2e-fastsim (commit 6bdf5392) and generalized the same way.
 
 No experiment-internal inputs, conditions, data or physics results are part of this repository.
