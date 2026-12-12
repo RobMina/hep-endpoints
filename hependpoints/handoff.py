@@ -100,7 +100,7 @@ class Handoff:
         if self.tasks and params.get("task") not in self.tasks:
             raise self._error("tasks")
         if len(refs) != 1:
-            raise self._error("one", task=params["task"])
+            raise self._error("one", task=params.get("task") or "this task")
         if self.param and self.param in params:
             raise self._error("conflict")
         return self._checked(refs[0])

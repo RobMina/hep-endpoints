@@ -7,7 +7,7 @@ from pathlib import Path
 
 import pytest
 
-from hependpoints import EndpointError, JobStatus, Resources
+from hependpoints import EndpointError, JobStatus, Resources, mcpserver
 from hependpoints import capabilities as C
 from hependpoints import parameters as P
 from hependpoints.handoff import Handoff
@@ -101,6 +101,21 @@ def test_unfilled_placeholder_and_resource_policy(ep, tmp_path):
     assert kit.check("j", {"task": "long", "events": 1}, [], []) == {"ok": False, "message": "600 min over the cap"}
 
 
+def test_render_is_one_pass_over_the_template(ep, tmp_path):
+    """A value that looks like a placeholder is substituted as text: never expanded, never unquoted."""
+    specs = {"a": P.enum("@p_b@", "@handoff_setup@", "plain"), "b": P.enum("$(id)", "x")}
+    tasks = {"t": Task(params=("a", "b"), metrics=("m",), resources=Resources(), body="run @p_a@ @p_b@\n"),
+             "h": Task(params=("a", "b"), metrics=("m",), resources=Resources(),
+                       body="@handoff_setup@run @p_a@ @p_b@ @other@\n")}
+    kit = Kit(ep, tmp_path, tasks=tasks, schema=lambda task, names: {k: specs[k] for k in names})
+    body, _ = kit.render({"task": "t", "a": "@p_b@", "b": "$(id)"})
+    assert body == "run '@p_b@' '$(id)'\n"
+    body, _ = kit.render({"task": "h", "a": "@handoff_setup@", "b": "x"})
+    assert body == "run '@handoff_setup@' x @other@\n"             # unknown tokens stay as they are
+    body, _ = kit.render({"task": "t", "a": "plain", "b": "x"})
+    assert body == "run plain x\n"
+
+
 def test_submit_status_results_cancel(kit, ep):
     assert kit.check("j1", {"task": "bench", "events": 5}, [], []) == {"ok": True, "message": ""}
     assert kit.submit("j1", {"task": "bench", "events": 5}, [], []) == {"handle": "j1"}
@@ -117,8 +132,11 @@ def test_submit_status_results_cancel(kit, ep):
         kit.check("j1", {"task": "scan", "card": "alt", "seed": 1}, [], []) and kit.submit(
             "j1", {"task": "scan", "card": "alt", "seed": 1}, [], [])
     assert kit.cancel("j1") == {"state": "cancelled"}
-    with pytest.raises(ValueError, match="bad handle"):
-        kit.submit("../x", {"task": "bench", "events": 5}, [], [])
+    for bad in ("../x", "/abs", "", None):
+        for call in (lambda h: kit.submit(h, {"task": "bench", "events": 5}, [], []), kit.status, kit.results,
+                     kit.cancel):
+            with pytest.raises(ValueError, match="bad handle"):
+                call(bad)
 
 
 def test_requested_metrics_bind_the_request(kit, ep, tmp_path):
@@ -283,12 +301,32 @@ def test_describe(kit):
 
 def test_make_server_needs_mcp_only_when_called(kit):
     try:
-        import mcp.server.mcpserver  # noqa: F401
+        mcpserver._sdk()                              # 1.x FastMCP or 2.x MCPServer
     except ImportError:
-        with pytest.raises(ImportError):
+        with pytest.raises(ImportError, match=r"hep-endpoints\[mcp\]"):
             make_server(kit)
         return
     assert make_server(kit, name="testkit") is not None
+
+
+class FakeServer:
+    def __init__(self, **kw):
+        self.kw, self.tools = kw, {}
+
+    def tool(self, structured_output=False):
+        def register(f):
+            self.tools[f.__name__] = f
+            return f
+        return register
+
+
+@pytest.mark.parametrize("v2", [True, False])
+def test_make_server_with_either_sdk(kit, monkeypatch, v2):
+    monkeypatch.setattr(mcpserver, "_sdk", lambda: (FakeServer, v2))
+    server = make_server(kit, name="testkit", version="3")
+    assert server.kw == ({"name": "testkit", "version": "3"} if v2 else {"name": "testkit"})
+    assert sorted(server.tools) == ["cancel", "check", "describe", "results", "status", "submit"]
+    assert server.tools["describe"]() == kit.describe()
 
 
 def test_default_state_dir_and_endpoint(tmp_path, monkeypatch):

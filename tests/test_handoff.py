@@ -50,6 +50,9 @@ def test_reference_checks_descriptor_only(tmp_path):
             H.reference([{**r, "uri": uri}], [], {"task": "scan"})
     with pytest.raises(ValueError, match="must be lists"):
         H.reference(None, [], {"task": "scan"})
+    any_task = Handoff(format="cardtext", label="t", noun="card", name="card", kind="card")
+    with pytest.raises(ValueError, match="^t: this task accepts exactly one card FileRef"):
+        any_task.reference([r], [r], {})                                # no task given: a refusal, not KeyError
 
 
 def test_resolve_binds_bytes_and_survives_removal(tmp_path):

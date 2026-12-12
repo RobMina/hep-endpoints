@@ -74,6 +74,27 @@ def admit_resources(endpoint, resources):
             raise ValueError(str(exc)) from exc
 
 
+def _substitute(template: str, values: Mapping[str, str], extra: str, extra_value: str) -> Tuple[str, str]:
+    """(text, residue): every ``@name@`` of `template` with a name in `values`, and the literal `extra` (the handoff
+    placeholder), replaced in one left-to-right pass over the template, so a substituted value is never scanned for
+    placeholders again. Other ``@...@`` tokens stay; `residue` is the template text left unreplaced (pieces joined by
+    NUL), for the unfilled-placeholder check."""
+    table = {f"@{k}@": v for k, v in values.items()}
+    if extra:
+        table.setdefault(extra, extra_value)
+    if not table:
+        return template, template
+    pattern = re.compile("|".join(re.escape(k) for k in sorted(table, key=len, reverse=True)))
+    out, kept, pos = [], [], 0
+    for m in pattern.finditer(template):
+        kept.append(template[pos:m.start()])
+        out += [template[pos:m.start()], table[m.group(0)]]
+        pos = m.end()
+    kept.append(template[pos:])
+    out.append(template[pos:])
+    return "".join(out), "\0".join(kept)
+
+
 class Kit:
     """The contract over one endpoint. State under ``state_dir``: ``out/<handle>/`` (fetched outputs),
     ``requests/<handle>.json`` (bound requests), ``tasks/<handle>.txt`` (the task of each submitted handle)."""
@@ -134,7 +155,8 @@ class Kit:
         return task.body
 
     def substitutions(self, task: Task, params, body) -> Dict[str, str]:
-        """{placeholder name: shell text}, replaced in this order as ``@name@``."""
+        """{placeholder name: shell text}, each ``@name@`` of the template replaced in one pass (a value is never
+        scanned for placeholders)."""
         return {f"p_{k}": shlex.quote(arg(params.get(k, task.defaults.get(k)))) for k in task.params}
 
     def describe_task(self, name, task: Task) -> dict:
@@ -208,11 +230,9 @@ class Kit:
             setup = h.stage_shell(handoff) + self.handoff_suffix
         else:
             setup = ""
-        for k, v in self.substitutions(t, params, body).items():
-            body = body.replace(f"@{k}@", v)
-        if any(s in body for s in self.placeholders):
+        body, residue = _substitute(body, self.substitutions(t, params, body), self.handoff_placeholder, setup)
+        if any(s in residue for s in self.placeholders):
             raise ValueError(f"{self.label}: unfilled placeholder in task {params['task']!r}")
-        body = body.replace(self.handoff_placeholder, setup)
         res = t.resources_for(params)
         admit_resources(self.ep, res)
         return body, res
@@ -242,9 +262,12 @@ class Kit:
         return self.handoff.resolve(ref, saved=saved)
 
     # -- contract -------------------------------------------------------------------------------------------------------
-    def _admit(self, name, params, files, inputs, requested_metrics=None):
+    def _check_handle(self, name):
         if not isinstance(name, str) or not HANDLE.fullmatch(name):
             raise ValueError(f"{self.label}: bad handle {name!r}")
+
+    def _admit(self, name, params, files, inputs, requested_metrics=None):
+        self._check_handle(name)
         if not isinstance(params, dict) or any(not isinstance(k, str) for k in params):
             raise ValueError(f"{self.label}: params must be an object with string keys")
         ref = self._reference(files, inputs, params)
@@ -355,6 +378,7 @@ class Kit:
         (tdir / f"{name}.txt").write_text(task)
 
     def status(self, handle) -> Dict[str, Any]:
+        self._check_handle(handle)
         h = self._handler(handle)
         if h is not None:
             return h.status(handle)
@@ -363,6 +387,7 @@ class Kit:
                 "poll_ms": self.poll_ms if s.state == "working" else 0, "progress": None}
 
     def results(self, handle) -> Dict[str, Any]:
+        self._check_handle(handle)
         result = self._results(handle)
         record = self._request(handle)
         if record is not None:
@@ -409,6 +434,7 @@ class Kit:
                 "metadata": meta}
 
     def cancel(self, handle) -> Dict[str, Any]:
+        self._check_handle(handle)
         h = self._handler(handle)
         if h is not None:
             return h.cancel(handle)
@@ -435,10 +461,18 @@ class Kit:
 
 def make_server(kit: Kit, name: str = "kit", version: str = "1"):
     """An MCP server (stdio: ``make_server(kit).run("stdio")``) with the six contract tools. Needs the ``mcp``
-    package (extra ``mcp``), imported here only."""
-    from mcp.server.mcpserver import MCPServer
+    package (extra ``mcp``; the 1.x ``FastMCP`` or the 2.x ``MCPServer`` API, as in hependpoints.mcpserver),
+    imported here only."""
+    from .mcpserver import _sdk
 
-    server = MCPServer(name=name, version=version)
+    cls, v2 = _sdk()
+    if v2:
+        server = cls(name=name, version=version)
+    else:                                            # 1.x FastMCP takes no version; its low-level server has one
+        server = cls(name=name)
+        low = getattr(server, "_mcp_server", None)
+        if low is not None and hasattr(low, "version"):
+            low.version = version
 
     @server.tool(structured_output=True)
     def submit(name: str, params: dict[str, Any], files: list[dict[str, Any]],
