@@ -17,17 +17,20 @@ Defaults: `HEPEP_WORKER_POLL_S` (30) and `HEPEP_WORKER_MAX_H` (48), or the calle
 
 ## GPU gate (`hependpoints.gpugate`)
 
-GPU work starts only with explicit approval and under a site cap. `request_size(jobs, gpus, minutes, expected)`
-sizes a request (GPU-hours at the wall limits, and expected GPU-hours where the caller has measured rates).
+A site cap on GPU work, enforced by the gate, and an approval step that the calling agent owes the user.
+`request_size(jobs, gpus, minutes, expected)` sizes a request (GPU-hours at the wall limits, and expected GPU-hours
+where the caller has measured rates); it refuses (`ValueError`) no jobs, a non-positive GPU count or wall limit, and
+an `expected` list whose length differs from the number of jobs.
 `GpuGate(cap_var="HEPEP_GPU_HOURS_CAP").check(size, allow, dry_run)` returns None or a `Refusal`:
 
 - the cap is a site setting, never a tool argument; unset or 0 turns GPU jobs off;
-- a request over the cap is an `error` naming the cap;
-- a request within the cap without the approval flag is `needs_approval`: the agent shows the size to the user and
-  repeats the call with the flag only after the user approved it;
+- a request over the cap is an `error` naming the cap (enforced: no flag overrides it);
+- a request within the cap without the approval flag is `needs_approval`: the agent must show the size to the user
+  and repeat the call with the flag only after the user approved it;
 - a dry run passes without the flag.
 
-The reply carries the size and the cap in its metadata, so the user sees what they approve.
+The gate cannot verify that approval: the flag is the calling agent's statement that the user approved the size it
+was shown. The reply carries the size and the cap in its metadata, so the user sees what they approve.
 
 ## MCP tool server (`hependpoints.mcpserver`)
 
@@ -45,6 +48,7 @@ request's outputs.
 ```
 Q/req/<id>.json   waiting          Q/done/<id>/   request.json + outputs (last = completion marker), or error.txt
 Q/run/<id>.json   claimed          Q/work/        worker scratch            Q/STOP   stop taking requests
+Q/workers/        one lock file per serving worker
 ```
 
 - `submit_and_wait(Q, request, out, wait_s)` queues one request, waits, copies the outputs to `out` and returns the
@@ -53,9 +57,14 @@ Q/run/<id>.json   claimed          Q/work/        worker scratch            Q/ST
   waited `gather_s`, calls the experiment's `run_batch(Q, requests)`, and stops on `STOP`, after `idle_s` without
   requests, or when another batch would not fit in `wall_s` (1.5 x the slowest batch plus a minute).
 - `run_batch` calls `finish(Q, request, [(name, value), ...])` or `finish(Q, request, error=...)` for each request.
-- Claims are atomic renames (a second worker loses the race harmlessly); `requeue_orphans` returns a dead worker's
-  claims to the queue; `check_pinned(request, digests)` refuses a request whose pinned input digests differ from the
-  worker's.
+  A request it leaves unfinished gets the error "worker did not finish the request"; when it raises, every
+  unfinished request of the batch gets the exception as its error, and the exception propagates.
+- Claims are atomic renames (a second worker loses the race harmlessly). A request's id is its file name.
+- Worker liveness: `serve` holds an exclusive `flock` on `Q/workers/<worker_id>.lock` while it runs and records its
+  id in each claim (`"worker"` in `run/<id>.json`). At startup `requeue_orphans` returns to the queue only the
+  unfinished claims whose worker no longer holds its lock (its process is gone), plus claims without a worker field
+  once they are 30 s old (`claim_grace_s`); a live worker's claims are left alone.
+- `check_pinned(request, digests)` refuses a request whose pinned input digests differ from the worker's.
 
 ## CVMFS single-file fetch (`hependpoints.cvmfs`)
 

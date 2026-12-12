@@ -1,17 +1,18 @@
-"""A sized GPU-request gate for agent tools: GPU work starts only with explicit approval and under a site cap.
+"""A sized GPU-request gate for agent tools: a site cap the gate enforces, and an approval step the calling agent owes.
 
 A tool that would submit GPU jobs first sizes the request (:func:`request_size`: jobs, GPUs per job, GPU-hours at the
 wall-time limits, and the expected GPU-hours where the caller has measured rates), then asks :meth:`GpuGate.check`:
 
 * the cap is a site setting, never a tool argument: the most GPU-hours (at the wall limits) one call may request,
   read from ``$HEPEP_GPU_HOURS_CAP`` (or the caller's own variable name, ``cap_var``); unset or 0 turns GPU jobs off;
-* a request over the cap is an ``error`` naming the cap;
+* a request over the cap is an ``error`` naming the cap (enforced: no flag overrides it);
 * a request within the cap without the approval flag (``allow_gpu`` by default) is ``needs_approval``: the agent
-  shows the size to the user and repeats the call with the flag only after the user approved it;
+  must show the size to the user and repeat the call with the flag only after the user approved it;
 * a dry run (size and check only) passes without the flag.
 
-The reply carries the request size (``metadata.gpu_request``) and the cap (``metadata.gpu_hours_cap``), so the user
-sees what they approve. :class:`Refusal` is a plain record; a tool server converts it to its own reply type.
+The gate cannot verify the approval: the flag is the calling agent's statement that the user approved the size it
+was shown, and obtaining that approval is the agent's obligation. The reply carries the request size
+(``metadata.gpu_request``) and the cap (``metadata.gpu_hours_cap``), so the user sees what they approve. :class:`Refusal` is a plain record; a tool server converts it to its own reply type.
 """
 from __future__ import annotations
 
@@ -30,8 +31,15 @@ def request_size(jobs: List[Any], gpus: int, minutes: int, expected: Iterable[Op
     """The size of a GPU request: ``len(jobs)`` jobs of ``gpus`` GPUs of ``gpu_type`` with a wall limit of
     ``minutes``; ``expected`` holds per job the (low, high) expected wall minutes, or None where not measured.
     GPU-hours requested = jobs x GPUs x wall limit (what the cap is checked against); expected GPU-hours are given
-    only when every job has a measured range (high ends capped at the wall limit)."""
+    only when every job has a measured range (high ends capped at the wall limit). ValueError for no jobs, a
+    non-positive ``gpus`` or ``minutes``, or an ``expected`` whose length differs from ``jobs``."""
     exp = list(expected)
+    if len(jobs) < 1:
+        raise ValueError("GPU request: no jobs")
+    if not gpus > 0 or not minutes > 0:
+        raise ValueError(f"GPU request: gpus ({gpus}) and minutes ({minutes}) must be positive")
+    if len(exp) != len(jobs):
+        raise ValueError(f"GPU request: {len(exp)} expected ranges for {len(jobs)} jobs")
     known = all(e is not None for e in exp)
     return {
         "jobs": len(jobs), "gpus_per_job": gpus, "gpu_type": gpu_type, "wall_limit_minutes_per_job": minutes,

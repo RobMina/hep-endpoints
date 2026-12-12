@@ -16,6 +16,14 @@ def test_request_size():
     assert describe(unknown) == "1 GPU job(s) of 2 gpu, 3.0 GPU-h at the wall limits"
 
 
+@pytest.mark.parametrize("jobs,gpus,minutes,expected,why", [
+    ([], 1, 60, [], "no jobs"), (["a"], 0, 60, [None], "must be positive"), (["a"], 1, 0, [None], "must be positive"),
+    (["a"], -1, 60, [None], "must be positive"), (["a", "b"], 1, 60, [None], "1 expected ranges for 2 jobs")])
+def test_request_size_refuses_bad_sizes(jobs, gpus, minutes, expected, why):
+    with pytest.raises(ValueError, match=why):
+        request_size(jobs, gpus, minutes, expected)
+
+
 def test_cap_setting():
     env = {}
     gate = GpuGate(environ=env)

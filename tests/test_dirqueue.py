@@ -30,7 +30,9 @@ def test_clients_share_a_batch(tmp_path):
     threads = [threading.Thread(target=client, args=(x,)) for x in (1, 2, -3)]
     for t in threads:
         t.start()
+    deadline = time.time() + 10
     while len(Q.pending(q)) < 3:
+        assert time.time() < deadline, "the clients did not queue their requests within 10 s"
         time.sleep(0.01)
     served = Q.serve(q, lambda queue, reqs: _run_batch(queue, reqs, seen), batch=3, gather_s=60, idle_s=0.2,
                      poll_s=0.02, log=lambda s: None)
@@ -67,8 +69,82 @@ def test_orphans_go_back_to_the_queue(tmp_path):
         (q / "run" / f"{rid}.json").write_text(json.dumps({"id": rid}))
     Q.finish(q, {"id": "b"}, [("point.json", {}), ("metrics.json", {})])  # b finished, its claim released
     (q / "run" / "b.json").write_text(json.dumps({"id": "b"}))            # a stale claim of a finished request
-    assert Q.requeue_orphans(q) == 1
+    assert Q.requeue_orphans(q) == 0                                       # a claim without a worker, just made
+    assert Q.requeue_orphans(q, now=time.time() + 3600) == 1               # ... and once it is old
     assert (q / "req" / "a.json").exists() and (q / "run" / "b.json").exists()
+
+
+def _queue(tmp_path, *ids):
+    q = tmp_path / "q"
+    for sub in ("req", "run", "done"):
+        (q / sub).mkdir(parents=True)
+    for rid in ids:
+        Q.write_atomic(q / "req" / f"{rid}.json", json.dumps({"id": rid, "submitted": 0.0}))
+    return q
+
+
+def test_a_live_workers_claims_are_left_alone(tmp_path):
+    q = _queue(tmp_path, "a", "b")
+    lock = Q.lock_worker(q, "w1")
+    assert lock is not None and Q.lock_worker(q, "w1") is None and Q.worker_alive(q, "w1")
+    assert [r["id"] for r in Q.take(q, batch=1, gather_s=0, worker="w1")] == ["a"]
+    assert json.loads((q / "run" / "a.json").read_text())["worker"] == "w1"
+    later = time.time() + 3600
+    assert Q.requeue_orphans(q, now=later) == 0 and (q / "run" / "a.json").exists()   # a second worker starting
+    lock.close()                                                                       # the worker dies
+    assert not Q.worker_alive(q, "w1")
+    assert Q.requeue_orphans(q) == 1 and (q / "req" / "a.json").exists()
+
+
+def test_a_dead_workers_claims_are_requeued(tmp_path):
+    q = _queue(tmp_path, "a")
+    assert [r["id"] for r in Q.take(q, batch=1, gather_s=0, worker="gone")] == ["a"]   # never held a lock
+    assert Q.requeue_orphans(q) == 1 and (q / "req" / "a.json").exists()
+    assert Q.take(q, batch=1, gather_s=0, worker="../x") and Q.requeue_orphans(q) == 1   # a bogus worker: dead
+
+
+def test_the_request_id_is_the_file_name(tmp_path):
+    q = _queue(tmp_path)
+    Q.write_atomic(q / "req" / "r1.json", json.dumps({"id": "../../outside", "submitted": 0.0}))
+    got = Q.take(q, batch=1, gather_s=0)
+    assert [r["id"] for r in got] == ["r1"]
+    Q.finish(q, got[0], error="x")
+    assert (q / "done" / "r1" / "error.txt").exists() and not (tmp_path / "outside").exists()
+
+
+def test_serve_errors_the_requests_a_failed_batch_left(tmp_path):
+    q = _queue(tmp_path, "a", "b", "c")
+
+    def boom(queue, reqs):
+        Q.finish(queue, reqs[0], [("point.json", {}), ("metrics.json", {})])
+        raise RuntimeError("device lost")
+    with pytest.raises(RuntimeError, match="device lost"):
+        Q.serve(q, boom, batch=3, gather_s=0, idle_s=0, poll_s=0, log=lambda s: None, worker_id="w")
+    done = q / "done"
+    assert (done / "a" / "metrics.json").exists() and not (done / "a" / "error.txt").exists()
+    for rid in ("b", "c"):
+        assert (done / rid / "error.txt").read_text() == "worker error: RuntimeError: device lost"
+    assert not list((q / "run").glob("*.json")) and not (q / "workers" / "w.lock").exists()
+
+
+def test_serve_errors_the_requests_a_batch_did_not_finish(tmp_path):
+    q = _queue(tmp_path, "a", "b")
+
+    def half(queue, reqs):
+        Q.finish(queue, reqs[0], [("point.json", {}), ("metrics.json", {})])
+        return 0.0
+    assert Q.serve(q, half, batch=2, gather_s=0, idle_s=0, poll_s=0, log=lambda s: None) == 2
+    assert not (q / "done" / "a" / "error.txt").exists()
+    assert (q / "done" / "b" / "error.txt").read_text() == "worker did not finish the request"
+    assert not list((q / "run").glob("*.json"))
+
+
+def test_one_serve_per_worker_id(tmp_path):
+    q = _queue(tmp_path)
+    lock = Q.lock_worker(q, "w")
+    with pytest.raises(RuntimeError, match="already serving"):
+        Q.serve(q, lambda queue, reqs: 0.0, idle_s=0, poll_s=0, log=lambda s: None, worker_id="w")
+    lock.close()
 
 
 def test_the_wait_times_out(tmp_path):
