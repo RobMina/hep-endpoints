@@ -106,6 +106,9 @@ def test_local_file_observations(tmp_path):
     assert status == "unknown" and "Symlink" in reason
     status, reason = C.local_file(str(tmp_path), "a/b.txt", messages={"present": "seen {relative}"})
     assert reason == "seen a/b.txt"
+    for bad in ("/etc/passwd", "../a/b.txt", "a/../../b.txt"):
+        with pytest.raises(ValueError, match="relative path without '..'"):
+            C.local_file(str(tmp_path / "a"), bad)
 
 
 def test_local_file_never_inspects_refused_storage(monkeypatch):

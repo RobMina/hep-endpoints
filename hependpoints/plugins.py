@@ -3,8 +3,10 @@
 A plugin is a module that adds tasks to a kit. :class:`TaskPlugins` finds plugin modules through an entry-point group
 that the experiment names (an installed package declares ``[project.entry-points."<group>"] <name> = "<module>"``)
 and, for plugins still inside the experiment's repository, through ``in_tree`` module names (imported when
-importable). A plugin from an entry point replaces an in-tree plugin that registers the same task, so a task can move
-to its own package without the kit noticing. Two entry-point plugins registering the same task are an error.
+importable). A plugin from an entry point replaces an in-tree plugin for the tasks both register (the in-tree module
+keeps its other tasks), so a task can move to its own package without the kit noticing. Two entry-point plugins
+registering the same task are an error. An in-tree name that is not installed (the module or a parent package is
+missing) is skipped; any other import error of an in-tree module propagates.
 
 Each plugin module lists its tasks in ``KIT_TASKS`` (tuple of str); everything else a plugin provides (how it
 registers tasks, its parameter schemas and capability rules) is the experiment kit's contract.
@@ -34,14 +36,17 @@ class TaskPlugins:
     def in_tree_modules(self) -> List[ModuleType]:
         out = []
         for name in self.in_tree:
+            parts = name.split(".")
+            absent = {".".join(parts[:k]) for k in range(1, len(parts) + 1)}   # the module and its parent packages
             try:
                 out.append(importlib.import_module(name))
-            except ImportError:
-                pass
+            except ModuleNotFoundError as exc:
+                if exc.name not in absent:
+                    raise                       # the plugin exists but one of its own imports is missing
         return out
 
     def by_task(self) -> Dict[str, ModuleType]:
-        """{task: plugin module}; an entry-point plugin replaces an in-tree plugin of the same task."""
+        """{task: plugin module}; an entry-point plugin replaces an in-tree plugin for the tasks both register."""
         if self._by_task is None:
             out: Dict[str, ModuleType] = {}
             for module in self.entry_point_modules():
@@ -50,11 +55,11 @@ class TaskPlugins:
                         raise ValueError(f"{self.label}: task {task!r} registered by both {out[task].__name__} and "
                                          f"{module.__name__} (entry points {self.group!r})")
                     out[task] = module
+            moved = set(out)
             for module in self.in_tree_modules():
-                if any(task in out for task in module.KIT_TASKS):
-                    continue                    # moved: its package registers it
                 for task in module.KIT_TASKS:
-                    out[task] = module
+                    if task not in moved:       # a moved task: its package registers it
+                        out[task] = module
             self._by_task = out
         return self._by_task
 

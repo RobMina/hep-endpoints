@@ -12,7 +12,8 @@ wall-time limits, and the expected GPU-hours where the caller has measured rates
 
 The gate cannot verify the approval: the flag is the calling agent's statement that the user approved the size it
 was shown, and obtaining that approval is the agent's obligation. The reply carries the request size
-(``metadata.gpu_request``) and the cap (``metadata.gpu_hours_cap``), so the user sees what they approve. :class:`Refusal` is a plain record; a tool server converts it to its own reply type.
+(``metadata.gpu_request``) and the cap (``metadata.gpu_hours_cap``), so the user sees what they approve.
+:class:`Refusal` is a plain record; a tool server converts it to its own reply type.
 """
 from __future__ import annotations
 

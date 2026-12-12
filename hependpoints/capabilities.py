@@ -129,7 +129,11 @@ def local_file(root, relative, *, refused_parts: Iterable[str] = (), messages: O
 
     Never follows a symlink and never inspects a path with a component in `refused_parts` (remote or tape-backed
     storage mounts). An absent root is unknown, not evidence that an endpoint lacks the file; once the root is
-    visible, a missing child is negative evidence. `messages` overrides entries of LOCAL_FILE_MESSAGES."""
+    visible, a missing child is negative evidence. `messages` overrides entries of LOCAL_FILE_MESSAGES. An absolute
+    `relative` or one with a ``..`` component is a ValueError (it would name a path outside `root`)."""
+    rel = os.fspath(relative)
+    if os.path.isabs(rel) or ".." in Path(rel).parts:
+        raise ValueError(f"local_file: {rel!r} must be a relative path without '..' components")
     text = {**LOCAL_FILE_MESSAGES, **(messages or {})}
     if not root:
         return "unknown", text["no_root"]

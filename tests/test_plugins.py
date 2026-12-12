@@ -57,3 +57,28 @@ def test_two_entry_points_for_one_task_are_refused(entry_points):
                                      FakeEntryPoint("b", _module("b.kit", ["alpha"]))]
     with pytest.raises(ValueError, match="registered by both a.kit and b.kit"):
         plugins.TaskPlugins("exp.kit_tasks", label="mykit").by_task()
+
+
+def test_an_entry_point_takes_only_the_tasks_it_registers(entry_points, monkeypatch):
+    old = _module("exp_in_tree_two", ["alpha", "beta"])
+    monkeypatch.setitem(sys.modules, "exp_in_tree_two", old)
+    moved = _module("pkg.kit", ["alpha"])
+    entry_points["exp.kit_tasks"] = [FakeEntryPoint("moved", moved)]
+    p = plugins.TaskPlugins("exp.kit_tasks", in_tree=("exp_in_tree_two",))
+    assert p.by_task() == {"alpha": moved, "beta": old}
+    assert p.modules() == [moved, old]
+
+
+def test_in_tree_import_errors(entry_points, monkeypatch, tmp_path):
+    pkg = tmp_path / "exp_plugin_pkg"
+    pkg.mkdir()
+    (pkg / "__init__.py").write_text("")
+    (pkg / "broken.py").write_text("import exp_dependency_that_is_not_installed\nKIT_TASKS = ('x',)\n")
+    (pkg / "failing.py").write_text("raise ImportError('half-installed plugin')\n")
+    monkeypatch.syspath_prepend(str(tmp_path))
+    for name in ("exp_plugin_pkg.absent", "exp_missing_parent.kit"):             # not installed: skipped
+        assert plugins.TaskPlugins("exp.kit_tasks", in_tree=(name,)).by_task() == {}
+    with pytest.raises(ModuleNotFoundError, match="exp_dependency_that_is_not_installed"):
+        plugins.TaskPlugins("exp.kit_tasks", in_tree=("exp_plugin_pkg.broken",)).by_task()
+    with pytest.raises(ImportError, match="half-installed plugin"):
+        plugins.TaskPlugins("exp.kit_tasks", in_tree=("exp_plugin_pkg.failing",)).by_task()
