@@ -72,7 +72,7 @@ class FakeFacility:
         url = urllib.parse.urlsplit(req.full_url)
         method, query = req.get_method(), dict(urllib.parse.parse_qsl(url.query))
         body = json.loads(req.data) if req.data else None
-        self.requests.append((method, url.path, query, body, req.headers.get("Authorization")))
+        self.requests.append((method, url.path, query, body, req.get_header("Authorization")))
         if url.path == "/openapi.json":
             return _Resp(200, json.dumps(self.spec).encode())
         for m, rx, o in self._routes:
@@ -81,7 +81,7 @@ class FakeFacility:
                 break
         else:
             raise urllib.error.HTTPError(req.full_url, 404, "nf", {}, io.BytesIO(b'{"detail": "Not Found"}'))
-        if o.get("security") and req.headers.get("Authorization") != f"Bearer {self.token}":
+        if o.get("security") and req.get_header("Authorization") != f"Bearer {self.token}":
             raise urllib.error.HTTPError(req.full_url, 401, "no", {}, io.BytesIO(b'{"detail": "bad token"}'))
         args = dict(query, **(body or {})) if o["operationId"] in ("ls", "view", "mkdir") else body
         out = getattr(self, o["operationId"])(args, **{k: urllib.parse.unquote(v) for k, v in g.groupdict().items()})
@@ -211,6 +211,37 @@ def test_token_sources(tmp_path, monkeypatch):
     assert c.bearer() == "tok"
     script.write_text("import sys\nsys.exit('no login')\n")
     with pytest.raises(EndpointError, match="token command failed.*no login"):
+        c.bearer()
+
+
+def test_the_token_is_never_sent_to_a_redirect(tmp_path):
+    fac = FakeFacility(openapi())
+    seen = []
+
+    def opener(req, timeout):
+        seen.append(req)
+        return fac(req, timeout)
+    c = I.IRIClient(api_url=fac.base, openapi=fac.spec, token="tok", opener=opener)
+    fac.jobs["x"] = {"state": "queued", "exit_code": None}
+    assert c.job_status("compute-1", "x")["state"] == "queued"
+    assert seen[-1].unredirected_hdrs.get("Authorization") == "Bearer tok"
+    assert "Authorization" not in seen[-1].headers                      # urllib copies these to a redirect
+
+
+def test_plain_http_only_on_localhost():
+    for url in ("http://iri.example.org", "ftp://iri.example.org", "iri.example.org"):
+        with pytest.raises(EndpointError, match="must be an https URL"):
+            I.IRIClient(api_url=url, token="t")
+    for url in ("http://localhost:8000", "http://127.0.0.1:9", "http://[::1]:9/api", "https://iri.example.org"):
+        assert I.IRIClient(api_url=url, token="t").api_url == url
+
+
+def test_token_command_timeout(tmp_path):
+    script = tmp_path / "slow.py"
+    script.write_text("import time\ntime.sleep(30)\n")
+    c = I.IRIClient(api_url="https://iri.example.org", openapi=openapi(), opener=lambda r, t: None,
+                    token_command=f"{shlex.quote(sys.executable)} {shlex.quote(str(script))}", token_timeout_s=0.5)
+    with pytest.raises(EndpointError, match="token command timed out after 0.5 s"):
         c.bearer()
 
 
@@ -347,6 +378,61 @@ def test_lost_launch_answer_is_not_relaunched(tmp_path):
     with pytest.raises(EndpointError, match="look for job hepep_p on the facility"):
         ep.submit("p", "true\n", Resources())
     assert not fac.launched
+
+
+def _refuse_launch(fac, code):
+    def launch(spec, resource_id):
+        raise urllib.error.HTTPError("u", code, "no", {}, io.BytesIO(b'{"detail": "refused"}'))
+    fac.launchJob = launch
+
+
+def test_a_refused_launch_can_be_retried(tmp_path):
+    fac = FakeFacility(openapi())
+    ep = endpoint(tmp_path, fac)
+    real = fac.launchJob
+    _refuse_launch(fac, 422)
+    with pytest.raises(I.IRIHTTPError, match="HTTP 422"):
+        ep.submit("p", "true\n", Resources())
+    assert ep.state.get("p") is None                                    # a definitive 4xx: no fence left
+    fac.launchJob = real
+    assert ep.submit("p", "true\n", Resources()).job_id == "1000.pbs"
+
+
+def test_a_5xx_launch_keeps_the_fence(tmp_path):
+    fac = FakeFacility(openapi())
+    ep = endpoint(tmp_path, fac)
+    _refuse_launch(fac, 503)
+    handle = "h" * 70
+    with pytest.raises(I.IRIHTTPError, match="HTTP 503"):
+        ep.submit(handle, "true\n", Resources())
+    assert ep.state.get(handle) is not None and not ep.state.get(handle).job_id
+    sent = ep.job_name(handle)
+    assert sent == ("hepep_" + handle)[:60] and len(sent) == 60
+    with pytest.raises(EndpointError, match=f"look for job {sent} on the facility"):
+        ep.submit(handle, "true\n", Resources())
+
+
+def test_a_script_too_long_for_one_argument_is_refused(tmp_path):
+    fac = FakeFacility(openapi())
+    ep = endpoint(tmp_path, fac)
+    big = "".join(f"echo {i:06d} {'x' * 90}\n" for i in range(1000))     # ~100 KiB -> ~133 KiB of base64
+    with pytest.raises(EndpointError, match="over the 120 KiB limit"):
+        ep.submit("big", big, Resources())
+    assert not fac.launched and ep.state.get("big") is None and not (tmp_path / "work" / "big").exists()
+    ep.submit("small", big[:60_000], Resources())
+    assert len(fac.launched) == 1
+
+
+def test_gpu_type_needs_job_resources(tmp_path):
+    fac = FakeFacility(openapi())
+    ep = endpoint(tmp_path, fac)
+    with pytest.raises(EndpointError, match="gpu_type 'big' is not mapped"):
+        ep.admit_resources(Resources(gpus=1, gpu_type="big"))
+    ep.admit_resources(Resources(gpus=1, gpu_type="any"))
+    ep.admit_resources(Resources(gpus=1))
+    custom = endpoint(tmp_path, fac, job_resources=lambda r: {"node_count": 1, "gpu_type": r.gpu_type})
+    custom.submit("g", "true\n", Resources(gpus=1, gpu_type="big"))
+    assert fac.launched[-1][1]["resources"] == {"node_count": 1, "gpu_type": "big"}
 
 
 def test_admission_and_settings(tmp_path, monkeypatch):

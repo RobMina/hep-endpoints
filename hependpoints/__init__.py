@@ -107,6 +107,13 @@ class StateDir:
         tmp.write_text(json.dumps(asdict(rec), indent=1))
         os.replace(tmp, p)
 
+    def delete(self, handle: str) -> None:
+        """Remove a handle's record (none is fine)."""
+        try:
+            self._path(handle).unlink()
+        except FileNotFoundError:
+            pass
+
 
 def _slurm(**kw):
     from .slurm_ssh import SlurmSSHEndpoint

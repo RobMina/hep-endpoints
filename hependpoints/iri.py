@@ -8,11 +8,13 @@ entry has a request body gets its fields as JSON, otherwise as query parameters.
 
 Configuration (arguments, else the environment; nothing facility-specific is built in):
 
-  api_url            $HEPEP_IRI_API_URL            base URL of the facility's IRI API (required)
+  api_url            $HEPEP_IRI_API_URL            base URL of the facility's IRI API (required; https, except on
+                                                   localhost, so the bearer token never travels in clear)
   openapi            $HEPEP_IRI_OPENAPI            URL or file of its OpenAPI document (default <api_url>/openapi.json)
   token / token_file $HEPEP_IRI_TOKEN_FILE         bearer token, or a file holding it (mode 600)
-  token_command      $HEPEP_IRI_TOKEN_COMMAND      a command printing the token (last stdout line), run per request;
-                                                   for tokens a helper refreshes (for example a Globus token manager)
+  token_command      $HEPEP_IRI_TOKEN_COMMAND      a command printing the token (last stdout line), run per request
+                                                   (``token_timeout_s``, default 60 s); for tokens a helper refreshes
+                                                   (for example a Globus token manager)
   compute_resource   $HEPEP_IRI_COMPUTE_RESOURCE   resource id of the compute system (jobs)
   storage_resource   $HEPEP_IRI_STORAGE_RESOURCE   resource id of the filesystem (ls, cat, job directories)
   endpoint only:     $HEPEP_IRI_WORKDIR (job directories on that filesystem, required), $HEPEP_IRI_ACCOUNT,
@@ -20,7 +22,13 @@ Configuration (arguments, else the environment; nothing facility-specific is bui
 
 Scripts travel inline (:func:`inline_spec`): some facilities implement neither file upload nor ``pre_launch``,
 limit the arguments of ``/bin/bash`` and flatten newlines in ``bash -c`` strings, so the script is one base64 word
-that is decoded to ``<directory>/<name>`` on the node and run from there.
+that is decoded to ``<directory>/<name>`` on the node and run from there. That ``bash -c`` argument is limited to
+:data:`MAX_INLINE_BYTES` (120 KiB; Linux refuses a single argument over 128 KiB); a longer script is refused.
+
+Resources map to PSI/J ``resources`` through ``job_resources`` (default :func:`default_job_resources`: one node, one
+process with the requested cores and GPUs). ``Resources.gpu_type`` and ``mem_gb`` are not mapped by the default; a
+facility that needs them passes its own ``job_resources``, and without one a ``gpu_type`` other than "" / "any" is
+refused.
 
 Command line (``python -m hependpoints.iri``):
 
@@ -57,6 +65,9 @@ USER_AGENT = "iri-api-client/1.0"   # the IRI reference client's agent; some fac
 FINAL = ("completed", "failed", "canceled")
 TASK_FINAL = ("completed", "failed")
 CONFIG_HINT = "see the hep-endpoints README, section iri"
+TOKEN_TIMEOUT_S = 60.0
+MAX_INLINE_BYTES = 120 * 1024       # the bash -c argument of an inline job; Linux MAX_ARG_STRLEN is 128 KiB
+LOCAL_HOSTS = ("localhost", "127.0.0.1", "::1")   # where plain http is allowed (a local test server)
 
 
 class IRIHTTPError(EndpointError):
@@ -77,8 +88,14 @@ class IRIClient:
 
     def __init__(self, api_url: Optional[str] = None, openapi: Any = None, token: Optional[str] = None,
                  token_file: Optional[str] = None, token_command: Optional[str] = None, timeout_s: float = 60.0,
-                 opener: Optional[Callable] = None, user_agent: str = USER_AGENT):
+                 opener: Optional[Callable] = None, user_agent: str = USER_AGENT, *,
+                 token_timeout_s: float = TOKEN_TIMEOUT_S):
         self.api_url = (api_url or site.require("HEPEP_IRI_API_URL", hint=CONFIG_HINT)).rstrip("/")
+        parts = urllib.parse.urlsplit(self.api_url)
+        if not (parts.scheme == "https" or (parts.scheme == "http" and parts.hostname in LOCAL_HOSTS)):
+            raise EndpointError(f"iri: api_url must be an https URL (plain http only on localhost), "
+                                f"not {self.api_url!r}: the bearer token travels with each call")
+        self.token_timeout_s = token_timeout_s
         self._openapi = openapi if openapi is not None else (site.setting("HEPEP_IRI_OPENAPI")
                                                             or self.api_url + "/openapi.json")
         self._spec: Optional[dict] = openapi if isinstance(openapi, dict) else None
@@ -132,8 +149,11 @@ class IRIClient:
                 raise EndpointError(f"iri: {p} is readable by others; chmod 600 it")
             return p.read_text().strip()
         if self.token_command:
-            r = subprocess.run(shlex.split(self.token_command), stdin=subprocess.DEVNULL, capture_output=True,
-                               text=True)
+            try:
+                r = subprocess.run(shlex.split(self.token_command), stdin=subprocess.DEVNULL, capture_output=True,
+                                   text=True, timeout=self.token_timeout_s)
+            except subprocess.TimeoutExpired:
+                raise EndpointError(f"iri: token command timed out after {self.token_timeout_s:g} s") from None
             lines = [x.strip() for x in r.stdout.splitlines() if x.strip()]
             if r.returncode or not lines:
                 raise EndpointError(f"iri: token command failed (rc {r.returncode}): {r.stderr.strip()[-300:]}")
@@ -157,13 +177,13 @@ class IRIClient:
             url += "?" + urllib.parse.urlencode(q, quote_via=urllib.parse.quote, safe="/")
         headers = {"Accept": "application/json", "User-Agent": self.user_agent}
         security = op.get("security", self.spec().get("security"))
-        if security:
-            headers["Authorization"] = "Bearer " + self.bearer()
         data = None
         if body is not None:
             data = json.dumps(body).encode("utf-8")
             headers["Content-Type"] = "application/json"
         req = urllib.request.Request(url, data=data, headers=headers, method=method)
+        if security:                               # never forwarded to a redirect target
+            req.add_unredirected_header("Authorization", "Bearer " + self.bearer())
         try:
             with self.opener(req, self.timeout_s) as r:
                 return r.status, dict(r.headers), r.read()
@@ -356,8 +376,14 @@ class IRIEndpoint:
         return (f"#!/bin/bash\nexport {self.env.job_dir_var}={d} {self.env.out_var}={d}/out\n"
                 f"umask 077\nmkdir -p \"${self.env.out_var}\"\n" + self.env.preamble + script)
 
+    def job_name(self, handle: str) -> str:
+        """The PSI/J job name of a handle (``<job_prefix>_<handle>``, cut to 60 characters)."""
+        return f"{self.env.job_prefix}_{handle}"[:60]
+
     def job_spec(self, handle: str, script: str, resources: Resources) -> dict:
-        """The PSI/J job spec sent to launchJob (script inline)."""
+        """The PSI/J job spec sent to launchJob (script inline). EndpointError when the inline ``bash -c`` argument
+        would exceed :data:`MAX_INLINE_BYTES`. Resources go through ``job_resources``; the default maps cores and
+        GPUs only (not ``gpu_type`` or ``mem_gb``)."""
         d = self._dir(handle)
         attributes: Dict[str, Any] = {"duration": int(resources.minutes) * 60}
         if self.queue:
@@ -366,14 +392,25 @@ class IRIEndpoint:
             attributes["account"] = self.account
         if self.custom_attributes:
             attributes["custom_attributes"] = dict(self.custom_attributes)
-        spec = {"name": f"{self.env.job_prefix}_{handle}"[:60], "directory": d, "stdout_path": f"{d}/job.out",
+        spec = {"name": self.job_name(handle), "directory": d, "stdout_path": f"{d}/job.out",
                 "stderr_path": f"{d}/job.err", "resources": self.job_resources(resources), "attributes": attributes}
-        return inline_spec(spec, self.body(handle, script), "job.sh", mkdir=True)
+        spec = inline_spec(spec, self.body(handle, script), "job.sh", mkdir=True)
+        size = len(spec["arguments"][-1].encode())
+        if size > MAX_INLINE_BYTES:
+            raise EndpointError(f"{self.name}: the inline job script of {handle!r} makes a {size // 1024} KiB "
+                                f"'bash -c' argument, over the {MAX_INLINE_BYTES // 1024} KiB limit (Linux refuses "
+                                "one argument over 128 KiB); ship large inputs separately and keep the script small")
+        return spec
 
     def admit_resources(self, resources: Resources) -> None:
-        """The configured wall-time cap, without contacting the facility."""
+        """The configured wall-time cap, and no GPU type the job resources cannot express (the default
+        ``job_resources`` maps no ``gpu_type``), without contacting the facility."""
         if self.max_minutes is not None and resources.minutes > self.max_minutes:
             raise EndpointError(f"{self.name}: {resources.minutes} min exceeds max_minutes {self.max_minutes:g}")
+        gpu_type = getattr(resources, "gpu_type", "")
+        if gpu_type not in (None, "", "any") and self.job_resources is default_job_resources:
+            raise EndpointError(f"{self.name}: gpu_type {gpu_type!r} is not mapped to PSI/J resources by default; "
+                                "pass a job_resources that requests it, or ask for gpu_type '' (any)")
 
     def submit(self, handle: str, script: str, resources: Resources) -> JobRecord:
         """Submit (idempotent per handle: the same script and resources return the same record)."""
@@ -385,7 +422,7 @@ class IRIEndpoint:
                     raise EndpointError(f"{handle!r} was already submitted with a different script or resources")
                 if not old.job_id:
                     raise EndpointError(f"{handle!r}: an earlier launch got no answer; look for job "
-                                        f"{self.env.job_prefix}_{handle} on the facility before anything else "
+                                        f"{self.job_name(handle)} on the facility before anything else "
                                         "(no automatic resubmission)")
                 return old
             self.admit_resources(resources)
@@ -394,7 +431,12 @@ class IRIEndpoint:
             self.client.mkdir(self.storage, d + "/out", parent=True, **self._fs_kw())
             rec = JobRecord(handle, sha, "", d, time.time(), resources.__dict__.copy())
             self.state.put(rec)                    # the fence: a lost answer is never relaunched blindly
-            job = self.client.launch_job(self.compute, spec)
+            try:
+                job = self.client.launch_job(self.compute, spec)
+            except IRIHTTPError as exc:
+                if 400 <= exc.code < 500:          # a definitive refusal: nothing was launched, a retry may launch
+                    self.state.delete(handle)
+                raise                              # transport errors and 5xx keep the fence
             job_id = str((job or {}).get("id") or "")
             if not job_id:
                 raise EndpointError(f"{handle!r}: launchJob answered without a job id: {json.dumps(job)[:300]}")

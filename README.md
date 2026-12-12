@@ -20,11 +20,12 @@ tool server needs the MCP SDK, extra `mcp`). It holds
 no experiment names, site paths, user names or accounts: every site setting comes from arguments or `HEPEP_*`
 environment variables, and the experiment package supplies its job environment through hooks.
 
-Provenance and users: the interface, the Slurm and EAF adapters, the durable submission intents, source snapshots
-and artifact bindings were extracted from `mu2e-fastsim-core` (commit 27bd922), the point worker, GPU gate, MCP
-server scaffold, CVMFS fetch and IRI driver from `mu2e-fastsim` (commit 6bdf5392), and generalized (see NOTICE). The
-intended users are experiment packages such as mu2e-fastsim-core, bdnmc-nova and bdnmc-dune, which depend on this
-package and keep their own settings.
+Provenance and users: the interface, the Slurm and EAF adapters, the durable submission intents, source snapshots and
+artifact bindings were extracted from `mu2e-fastsim-core` (commit 27bd922); the point worker, GPU gate, MCP server
+scaffold, CVMFS fetch, IRI driver, evaluator kit (kit, parameters, capabilities, file handoff, task plugins),
+streamed-input staging and directory queue from `mu2e-fastsim` (commits 6bdf5392 and 95dd7490); all were generalized
+(see NOTICE). The jobsub_lite adapter was written for this package. The intended users are experiment packages such as
+mu2e-fastsim-core, bdnmc-nova and bdnmc-dune, which depend on this package and keep their own settings.
 
 ## Install and test
 
@@ -147,10 +148,10 @@ job layout and what has been run against a real schedd: [docs/jobsub.md](docs/jo
 
 | Argument | Variable | Meaning |
 |---|---|---|
-| `api_url` | `HEPEP_IRI_API_URL` | base URL of the facility's IRI API (required) |
+| `api_url` | `HEPEP_IRI_API_URL` | base URL of the facility's IRI API (required; https, plain http only on localhost) |
 | `openapi` | `HEPEP_IRI_OPENAPI` | URL or file of its OpenAPI document (default `<api_url>/openapi.json`) |
 | `token_file` | `HEPEP_IRI_TOKEN_FILE` | bearer token file, mode 600 |
-| `token_command` | `HEPEP_IRI_TOKEN_COMMAND` | command printing the token (last line of stdout), run per request |
+| `token_command` | `HEPEP_IRI_TOKEN_COMMAND` | prints the token (last stdout line); run per request, 60 s timeout |
 | `compute_resource` | `HEPEP_IRI_COMPUTE_RESOURCE` | resource id of the compute system |
 | `storage_resource` | `HEPEP_IRI_STORAGE_RESOURCE` | resource id of the filesystem holding the job directories |
 | `workdir` | `HEPEP_IRI_WORKDIR` | job directories on that filesystem (endpoint; required) |
@@ -158,10 +159,13 @@ job layout and what has been run against a real schedd: [docs/jobsub.md](docs/jo
 | `max_minutes` | `HEPEP_IRI_MAX_MINUTES` | admission cap on the wall time |
 
 Also `custom_attributes` (PSI/J `attributes.custom_attributes`) and `job_resources` (`Resources` -> PSI/J `resources`;
-default one node, one process with the requested cores and GPUs). The client calls operations by OpenAPI
-`operationId`, so it follows a facility's paths and API versions; scripts travel inline (base64 in `bash -c`), and
-`fetch` copies text outputs with `ls` and `view`. `python -m hependpoints.iri {submit,state,wait,cancel,cat,ls,inline}`
-drives the API by hand. See [docs/iri.md](docs/iri.md).
+default one node, one process with the requested cores and GPUs). The default does not map `Resources.gpu_type` or
+`mem_gb`: a facility that needs them takes a `job_resources` that sets them, and without one a `gpu_type` other than
+`""` or `"any"` is refused. The client calls operations by OpenAPI `operationId`, so it follows a facility's paths and
+API versions; scripts travel inline (base64 in `bash -c`, refused over 120 KiB, below the 128 KiB Linux limit on one
+argument), and `fetch` copies text outputs with `ls` and `view`.
+`python -m hependpoints.iri {submit,state,wait,cancel,cat,ls,inline}` drives the API by hand. See
+[docs/iri.md](docs/iri.md).
 
 ## Agent tool servers and CVMFS
 
