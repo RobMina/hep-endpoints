@@ -26,6 +26,7 @@ from __future__ import annotations
 
 import argparse
 import hashlib
+import http.client
 import os
 import re
 import sqlite3
@@ -79,7 +80,7 @@ def get(url, attempts=ATTEMPTS, backoff=BACKOFF_S, timeout=TIMEOUT_S, opener=Non
             if e.code < 500:
                 raise
             err = e
-        except (OSError, TimeoutError) as e:   # URLError, socket timeout, connection reset
+        except (OSError, TimeoutError, http.client.HTTPException) as e:   # URLError, timeout, reset, IncompleteRead
             err = e
         if k + 1 < attempts:
             sleep(backoff * 2 ** k)
@@ -103,7 +104,9 @@ class Repo:
                 err = e
         else:
             raise RuntimeError(f"no Stratum-1 answered for {repo}: {err}")
-        self.root = next(line[1:] for line in pub.splitlines() if line.startswith("C"))
+        self.root = next((line[1:] for line in pub.splitlines() if line.startswith("C")), None)
+        if not self.root:
+            raise ValueError(f"{self.server}/cvmfs/{repo}/.cvmfspublished has no root catalog (C) line")
 
     def _object(self, h, suffix="", verify=True):
         """A content-addressed object: the chosen server first, then the other Stratum-1s (same hash, same bytes).
@@ -124,7 +127,7 @@ class Repo:
                 if e.code < 500 and e.code != 404:
                     raise
                 err = e
-            except (OSError, TimeoutError, zlib.error) as e:
+            except (OSError, TimeoutError, http.client.HTTPException, zlib.error) as e:
                 err = e
         raise err
 
@@ -147,7 +150,7 @@ class Repo:
             if sub:
                 h = max(sub, key=lambda x: len(x[0]))[1]
                 continue
-            m = hashlib.md5(path.encode()).digest()
+            m = hashlib.md5(path.encode(), usedforsecurity=False).digest()
             p1, p2 = struct.unpack("<qq", m)
             row = db.execute("SELECT hash, size, flags FROM catalog WHERE md5path_1=? AND md5path_2=?",
                              (p1, p2)).fetchone()

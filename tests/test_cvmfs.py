@@ -1,6 +1,7 @@
 """CVMFS single-file fetch: retries and backoff, final 4xx, server fallback, content-hash checks and a full catalog
 walk (nested catalog, chunked file) against an in-memory Stratum-1."""
 import hashlib
+import http.client
 import io
 import os
 import sqlite3
@@ -55,6 +56,11 @@ def test_5xx_is_retried_4xx_is_final():
     with pytest.raises(urllib.error.HTTPError):
         C.get("u", opener=op, sleep=lambda s: None)
     assert len(calls) == 1
+
+
+def test_a_truncated_body_is_retried():
+    op, calls = _opener([http.client.IncompleteRead(b"par", 10), b"ok"])
+    assert C.get("u", opener=op, sleep=lambda s: None) == b"ok" and len(calls) == 2
 
 
 def test_server_list(monkeypatch):
@@ -163,6 +169,24 @@ def test_object_falls_back_when_the_chosen_server_fails():
         s.down.add("http://a")
         assert r.read("/a/small.txt") == small
         assert any(u.startswith("http://b") for u in s.calls)
+
+
+def test_a_truncated_object_falls_back_to_the_next_server():
+    s, small, _ = _repo()
+
+    def get(url):
+        if url.startswith("http://a/") and "/data/" in url:
+            raise http.client.IncompleteRead(b"par", 10)
+        return s.get(url)
+    with C.Repo(s.repo, servers=["http://a", "http://b"], http_get=get) as r:
+        assert r.server == "http://a" and r.read("/a/small.txt") == small
+
+
+def test_a_manifest_without_a_root_catalog_is_refused():
+    s = Stratum1()
+    s.objects[".cvmfspublished"] = b"Rsomething\n"
+    with pytest.raises(ValueError, match="no root catalog"):
+        C.Repo(s.repo, servers=["http://a"], http_get=s.get)
 
 
 def test_no_server_answers():

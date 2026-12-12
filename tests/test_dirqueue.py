@@ -70,8 +70,9 @@ def test_orphans_go_back_to_the_queue(tmp_path):
     Q.finish(q, {"id": "b"}, [("point.json", {}), ("metrics.json", {})])  # b finished, its claim released
     (q / "run" / "b.json").write_text(json.dumps({"id": "b"}))            # a stale claim of a finished request
     assert Q.requeue_orphans(q) == 0                                       # a claim without a worker, just made
-    assert Q.requeue_orphans(q, now=time.time() + 3600) == 1               # ... and once it is old
-    assert (q / "req" / "a.json").exists() and (q / "run" / "b.json").exists()
+    assert not (q / "run" / "b.json").exists()                             # b's stale claim is only released
+    assert Q.requeue_orphans(q, now=time.time() + 3600) == 1               # ... and a once it is old
+    assert (q / "req" / "a.json").exists() and not (q / "req" / "b.json").exists()
 
 
 def _queue(tmp_path, *ids):
@@ -101,6 +102,45 @@ def test_a_dead_workers_claims_are_requeued(tmp_path):
     assert [r["id"] for r in Q.take(q, batch=1, gather_s=0, worker="gone")] == ["a"]   # never held a lock
     assert Q.requeue_orphans(q) == 1 and (q / "req" / "a.json").exists()
     assert Q.take(q, batch=1, gather_s=0, worker="../x") and Q.requeue_orphans(q) == 1   # a bogus worker: dead
+
+
+def test_a_requeued_claim_forgets_its_dead_worker(tmp_path):
+    q = _queue(tmp_path, "a")
+    assert Q.take(q, batch=1, gather_s=0, worker="gone") and Q.requeue_orphans(q) == 1
+    assert "worker" not in json.loads((q / "req" / "a.json").read_text())
+    assert [p.name for p in (q / "run").iterdir()] == []                   # no private requeue file left behind
+    assert [r["id"] for r in Q.take(q, batch=1, gather_s=0)] == ["a"]      # claimed again, worker not yet recorded:
+    assert Q.requeue_orphans(q) == 0 and (q / "run" / "a.json").exists()   # the grace period protects it
+
+
+def test_an_errored_claim_is_released_not_rerun(tmp_path):
+    q = _queue(tmp_path, "a")
+    (req,) = Q.take(q, batch=1, gather_s=0, worker="gone")
+    (q / "done" / "a").mkdir()
+    Q.write_atomic(q / "done" / "a" / "error.txt", "boom")
+    assert Q.requeue_orphans(q) == 0                                       # the worker died after writing the error
+    assert not (q / "run" / "a.json").exists() and not (q / "req" / "a.json").exists()
+    Q.finish(q, req, error="boom")                                         # a late finish of a released claim is fine
+
+
+def test_worker_alive_probes_with_a_shared_lock(tmp_path, monkeypatch):
+    import errno
+    import fcntl
+    q = _queue(tmp_path)
+    lock = Q.lock_worker(q, "w1")
+    Q.worker_lock_path(q, "w1").chmod(0o444)                               # the probe needs only read access
+    assert Q.worker_alive(q, "w1")
+    lock.close()
+    assert not Q.worker_alive(q, "w1")
+    calls = []
+
+    def flock(fh, op):
+        calls.append(op)
+        raise OSError(errno.EBADF, "bad file descriptor")
+    monkeypatch.setattr(Q.fcntl, "flock", flock)
+    with pytest.raises(OSError):                                           # not "alive": an error is not a holder
+        Q.worker_alive(q, "w1")
+    assert calls == [fcntl.LOCK_SH | fcntl.LOCK_NB]
 
 
 def test_the_request_id_is_the_file_name(tmp_path):

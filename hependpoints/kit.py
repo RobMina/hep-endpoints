@@ -156,7 +156,8 @@ class Kit:
 
     def substitutions(self, task: Task, params, body) -> Dict[str, str]:
         """{placeholder name: shell text}, each ``@name@`` of the template replaced in one pass (a value is never
-        scanned for placeholders)."""
+        scanned for placeholders). The values are ``shlex.quote``d: a template must use ``@p_x@`` unquoted, never
+        inside "..." or '...'."""
         return {f"p_{k}": shlex.quote(arg(params.get(k, task.defaults.get(k)))) for k in task.params}
 
     def describe_task(self, name, task: Task) -> dict:

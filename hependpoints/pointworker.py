@@ -32,6 +32,7 @@ import argparse
 import fcntl
 import json
 import os
+import re
 import signal
 import socket
 import sys
@@ -61,12 +62,22 @@ class PointBackend(Protocol):
     def results(self, handle: str) -> Any: ...
 
 
+POINT_NAME = re.compile(r"[A-Za-z0-9_][A-Za-z0-9_.-]*")   # one path component: no "/", no leading "."
+
+
+def check_name(name: str) -> str:
+    """``name`` if it is a valid point name (it becomes a file name), else ValueError."""
+    if not isinstance(name, str) or not POINT_NAME.fullmatch(name):
+        raise ValueError(f"pointworker: bad point name {name!r}")
+    return name
+
+
 def heartbeat_path(root: Path, name: str, subdir: str = WORKERS) -> Path:
-    return Path(root) / subdir / f"{name}.json"
+    return Path(root) / subdir / f"{check_name(name)}.json"
 
 
 def lock_path(root: Path, name: str, subdir: str = WORKERS) -> Path:
-    return Path(root) / subdir / f"{name}.lock"
+    return Path(root) / subdir / f"{check_name(name)}.lock"
 
 
 def write_json(path: Path, data: Dict[str, Any]) -> None:

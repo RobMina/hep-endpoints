@@ -8,6 +8,8 @@ import textwrap
 import threading
 from pathlib import Path
 
+import pytest
+
 from hependpoints import pointworker as W
 
 
@@ -158,6 +160,16 @@ def test_subdir_and_paths(tmp_path):
     be = Backend(tmp_path, {"p": point("p.a")}, rounds=1)
     assert W.run("p", be, poll_s=0, subdir="w") == 0
     assert W.read_heartbeat(tmp_path, "p", "w")["phase"] == "done" and W.read_heartbeat(tmp_path, "p") == {}
+
+
+def test_a_point_name_is_one_path_component(tmp_path):
+    for bad in ("../x", "a/b", ".hidden", "", "x\n"):
+        with pytest.raises(ValueError, match="bad point name"):
+            W.lock_path(tmp_path, bad)
+        with pytest.raises(ValueError, match="bad point name"):
+            W.run(bad, Backend(tmp_path, {}, rounds=1), poll_s=0)
+    assert not (tmp_path / "mcp_workers").exists() and not list(tmp_path.parent.glob("x.lock"))
+    assert W.read_heartbeat(tmp_path, "../x") == {}
 
 
 def test_worker_process_from_its_command_line(tmp_path):

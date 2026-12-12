@@ -27,10 +27,7 @@ class TaskPlugins:
         self._by_task: Optional[Dict[str, ModuleType]] = None
 
     def entry_point_modules(self) -> List[ModuleType]:
-        try:
-            eps = metadata.entry_points(group=self.group)
-        except TypeError:                       # Python < 3.10
-            eps = metadata.entry_points().get(self.group, ())
+        eps = metadata.entry_points(group=self.group)
         return [ep.load() for ep in sorted(eps, key=lambda ep: ep.name)]
 
     def in_tree_modules(self) -> List[ModuleType]:

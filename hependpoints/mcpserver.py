@@ -113,9 +113,9 @@ def load_site_env(path, environ=os.environ, skip: Sequence[str] = ("PYTHONPATH",
     """Set the plain ``NAME=value`` (or ``export NAME=value``) lines of a site file in ``environ``.
 
     Comments and blank lines are skipped; a value is read as one shell word (quotes removed) with ``$NAME`` and
-    ``${NAME}`` of variables set earlier expanded. Anything else (commands, functions) is refused: the file is
-    configuration, not a script. Variables already set in the environment win, so an MCP client's ``env`` block
-    overrides the file. Names in `skip` are ignored (PYTHONPATH is read only at interpreter start). Returns the
+    ``${NAME}`` of variables set earlier expanded, inside single quotes too (unlike a shell). Anything else
+    (commands, functions) is refused: the file is configuration, not a script. Variables already set to a non-empty
+    value in the environment win, so an MCP client's ``env`` block overrides the file; an empty one is replaced. Names in `skip` are ignored (PYTHONPATH is read only at interpreter start). Returns the
     names it set."""
     names = []
     for n, line in enumerate(Path(path).expanduser().read_text().splitlines(), 1):

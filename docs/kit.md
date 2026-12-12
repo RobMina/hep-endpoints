@@ -19,6 +19,10 @@ defaults, the metrics it returns and its `Resources`. The job writes `$<OUT>/met
 map. Tasks that need more than a rendered body on some endpoints (inputs streamed into the running job, fan-out) name
 a *delegate* (`applies(endpoint)`, `make(kit)`) whose handler implements the contract methods itself.
 
+A placeholder is replaced by a single-quoted shell word (`shlex.quote`), which is safe only where an unquoted word
+would be: write `--x=@p_name@` or `X=@p_name@`, never `"--x=@p_name@"` or `'@p_name@'`. Inside double quotes a
+free-form string value could run `$(...)`.
+
 The experiment subclasses `Kit` (or passes `tasks`, `delegates` and `schema`) and overrides the hooks documented on
 each method: `make_endpoint`, `schema`, `template`, `substitutions`, `describe_task`, `capabilities`, `check_output`,
 `check_metrics`, `refuse_render`. State lives under `state_dir` (default `<HEPEP_STATE_DIR>/kit`).

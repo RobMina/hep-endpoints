@@ -17,10 +17,12 @@ Layout under the queue directory Q:
 
 The experiment supplies the batch runner (``run_batch(queue, requests) -> seconds``), which calls :func:`finish` once
 per request; a request it leaves unfinished, or all of a batch when it raises, gets an error. Standard library only
-(POSIX: the worker lock is ``fcntl.flock``, which also works across hosts on NFS).
+(POSIX: the worker lock is ``fcntl.flock``, which also works across hosts on NFS; the liveness probe takes a
+shared lock, so it needs only read access to the lock file).
 """
 from __future__ import annotations
 
+import errno
 import fcntl
 import json
 import os
@@ -144,9 +146,13 @@ def worker_alive(queue, worker) -> bool:
     except OSError:
         return False                      # never locked here, or removed by its worker on exit
     try:
-        fcntl.flock(fh, fcntl.LOCK_EX | fcntl.LOCK_NB)
-    except OSError:
-        return True
+        # A shared probe: it conflicts with the worker's exclusive lock and, unlike LOCK_EX, needs no write access,
+        # which NFS (flock emulated by fcntl byte-range locks) requires of an exclusive lock.
+        fcntl.flock(fh, fcntl.LOCK_SH | fcntl.LOCK_NB)
+    except OSError as e:
+        if e.errno in (errno.EWOULDBLOCK, errno.EAGAIN, errno.EACCES):
+            return True
+        raise
     finally:
         fh.close()                        # closing releases a lock taken just now
     return False
@@ -157,11 +163,14 @@ def requeue_orphans(queue, marker: str = OUTPUTS[-1], *, claim_grace_s: float = 
     """Requests whose worker is gone, back to req/: claims in run/ without a completion ``marker`` in done/ whose
     recorded worker no longer holds its lock. A claim without a "worker" field (taken without one, or by an older
     version) counts as orphaned once it is ``claim_grace_s`` old, so a claim whose worker is recording itself right
-    now is left alone. Returns the number requeued."""
+    now is left alone. A requeued claim loses its "worker" field, so its next claim gets the same grace. A claim whose
+    request already finished (``marker`` or error.txt in done/) is only released. Returns the number requeued."""
     now = time.time() if now is None else now
     n = 0
     for p in Path(queue, "run").glob("*.json"):
-        if (Path(queue, "done", p.stem) / marker).exists():
+        done = Path(queue, "done", p.stem)
+        if (done / marker).exists() or (done / "error.txt").exists():
+            p.unlink(missing_ok=True)     # finished (result or error); its worker died before releasing the claim
             continue
         try:
             claim = json.loads(p.read_text())
@@ -174,10 +183,17 @@ def requeue_orphans(queue, marker: str = OUTPUTS[-1], *, claim_grace_s: float = 
                 continue
         elif now - changed < claim_grace_s:
             continue
+        # Take the claim under a private name (atomic; another requeuer loses the race), drop the dead worker's id
+        # so the next claim of this request gets the grace period, then put it back in req/.
+        mine = p.with_name(f".{p.name}.requeue.{os.getpid()}.{uuid.uuid4().hex[:8]}")
         try:
-            os.replace(p, Path(queue, "req", p.name))
+            os.replace(p, mine)
         except FileNotFoundError:
             continue
+        if isinstance(claim, dict) and "worker" in claim:
+            claim.pop("worker")
+            mine.write_text(json.dumps(claim, indent=1))
+        os.replace(mine, Path(queue, "req", p.name))
         n += 1
     return n
 
@@ -194,8 +210,7 @@ def finish(queue, req: Mapping, outputs: Optional[Iterable[Tuple[str, object]]] 
         for name, value in outputs or ():
             write_atomic(d / name, json.dumps(value, indent=1))
     run = Path(queue, "run", f"{req['id']}.json")
-    if run.exists():
-        run.unlink()
+    run.unlink(missing_ok=True)           # requeue_orphans may release a finished claim first
 
 
 def check_pinned(req: Mapping, have: Mapping[str, str], key: str = "data_sha256") -> Optional[str]:
