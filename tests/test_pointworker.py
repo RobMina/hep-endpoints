@@ -124,6 +124,14 @@ def test_submit_error_is_recorded(tmp_path, capsys):
     assert "seed 13 refused" in capsys.readouterr().err
 
 
+def test_the_command_line_passes_max_errors(tmp_path, monkeypatch):
+    import signal
+    monkeypatch.setattr(signal, "signal", lambda *a: None)              # main installs a SIGTERM handler
+    be = Backend(tmp_path, {"p": point("p.a")}, submit_error="seed 13 refused")
+    argv = ["--state-dir", str(tmp_path), "--point", "p", "--poll-s", "0"]
+    assert W.main(argv, lambda d: be, max_errors=1) == 1 and be.submit_calls == 1
+
+
 def test_transient_backend_errors_are_survived(tmp_path):
     be = Backend(tmp_path, {"p": point("p.a")}, rounds=1, status_errors=2)
     assert W.run("p", be, poll_s=0) == 0
