@@ -158,6 +158,12 @@ The endpoints never know the experiment. The experiment package supplies:
    dispatch; `runtime_prefix(manifest, guard=..., out_var=...)` takes the experiment's guard and output variable,
    `binding(..., identity=..., label=...)` its own identity function for extra artifacts. See
    [docs/artifact-bindings.md](docs/artifact-bindings.md).
+6. **Streamed inputs** (`hependpoints.staging`): inputs that may not be stored on the endpoint are streamed from a
+   source host (`SshCatSource`) into the running job's node storage, verified against the pinned manifest, used and
+   deleted by the job's EXIT trap, which writes a receipt (`require_receipt` refuses results without it). The job-side
+   shell fragments (inbox, wait, trap, node-shared cache with flock'ed holders) are rendered from the experiment's
+   prefixes, lock names, budgets and output variable; the controller side is a stream driver (`StreamedTask`), a
+   cross-process cap on ssh channels (`ChannelSlots`) and the wait-budget formula. See [docs/staging.md](docs/staging.md).
 
 ## Example
 
@@ -186,6 +192,7 @@ The same script runs on the grid with `JobsubEndpoint(environment=env, image=...
 - [docs/slurm-recovery.md](docs/slurm-recovery.md): durable intents, locks, reconciliation, limits
 - [docs/jobsub.md](docs/jobsub.md): the jobsub endpoint, its job layout, and what has been checked on a real grid
 - [docs/artifact-bindings.md](docs/artifact-bindings.md): snapshots, pinned inputs and image checks
+- [docs/staging.md](docs/staging.md): streamed inputs, copy-compute-delete and the deletion receipt
 
 License: Apache-2.0 (LICENSE, NOTICE).
 

@@ -7,4 +7,8 @@ The endpoint interface, the Slurm-over-SSH and EAF adapters, the durable submiss
 the artifact bindings and their tests were extracted from mu2e-fastsim-core (commit 27bd922) and generalized to be
 experiment-neutral; that code carries the copyright above. The jobsub_lite adapter was written for this package.
 
+The streamed-input staging layer (hependpoints.staging: the inbox handshake, node-shared cache with holder files, the
+EXIT-trap deletion receipt, the stream driver, channel slots and the wait budget) and its tests were extracted from
+mu2e-fastsim (commit 6bdf5392) and generalized the same way.
+
 No experiment-internal inputs, conditions, data or physics results are part of this repository.
