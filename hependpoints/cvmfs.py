@@ -14,6 +14,12 @@ through its own Stratum-1 or a proxy sets the variable (proxies: the usual ``htt
 Retries: each GET is tried ``ATTEMPTS`` times per server with exponential backoff (``BACKOFF_S``, doubling) on
 timeouts, network errors and HTTP 5xx; a 4xx is final. Content-addressed objects fall back to the other servers.
 
+Integrity: every content-addressed object whose expected hash is known (the root catalog from the manifest, nested
+catalogs, file contents and chunks) is checked against the SHA-1 of the downloaded (compressed) bytes, and a mismatch
+falls back to the next server. Objects named by another hash algorithm (a suffix such as ``-rmd160`` or
+``-shake128``, or the catalog's hash-algorithm flag bits) are not verified. The manifest itself is not
+signature-checked.
+
     python -m hependpoints.cvmfs [--server URL ...] <repository> </path/in/repo> <output file>
 """
 from __future__ import annotations
@@ -21,6 +27,7 @@ from __future__ import annotations
 import argparse
 import hashlib
 import os
+import re
 import sqlite3
 import struct
 import sys
@@ -28,6 +35,7 @@ import tempfile
 import time
 import urllib.error
 import urllib.request
+import uuid
 import zlib
 from typing import Callable, Optional, Sequence
 
@@ -38,6 +46,13 @@ DEFAULT_SERVERS = ("http://cvmfs-s1fnal.opensciencegrid.org:8000", "http://cvmfs
 SERVERS_VAR = "HEPEP_CVMFS_SERVERS"
 ATTEMPTS, BACKOFF_S, TIMEOUT_S = 4, 5.0, 60   # per server; backoff doubles after each failure
 USER_AGENT = "hependpoints-cvmfs"
+SHA1_HEX = re.compile(r"[0-9a-f]{40}")          # a plain SHA-1 object name (no algorithm suffix)
+FLAG_DIR, FLAG_LINK = 1, 8                       # catalog entry flags (CVMFS catalog schema)
+FLAG_HASH_MASK, FLAG_HASH_SHIFT = 0x700, 8       # hash-algorithm bits of the flags; 0 = SHA-1
+
+
+class HashMismatch(IOError):
+    """A downloaded object whose SHA-1 differs from the name it was fetched by."""
 
 
 def server_list(explicit: Optional[Sequence[str]] = None) -> tuple:
@@ -90,12 +105,21 @@ class Repo:
             raise RuntimeError(f"no Stratum-1 answered for {repo}: {err}")
         self.root = next(line[1:] for line in pub.splitlines() if line.startswith("C"))
 
-    def _object(self, h, suffix=""):
-        """A content-addressed object: the chosen server first, then the other Stratum-1s (same hash, same bytes)."""
+    def _object(self, h, suffix="", verify=True):
+        """A content-addressed object: the chosen server first, then the other Stratum-1s (same hash, same bytes).
+        With ``verify``, a plain SHA-1 name is checked against the SHA-1 of the downloaded compressed bytes and a
+        mismatch tries the next server. Names with a hash-algorithm suffix ("-rmd160", "-shake128", ...) are not
+        verified: only SHA-1 is implemented here."""
+        check = verify and SHA1_HEX.fullmatch(h) is not None
         err = None
         for s in [self.server] + [x for x in self.servers if x != self.server]:
+            url = f"{s}/cvmfs/{self.repo}/data/{h[:2]}/{h[2:]}{suffix}"
             try:
-                return zlib.decompress(self._get(f"{s}/cvmfs/{self.repo}/data/{h[:2]}/{h[2:]}{suffix}"))
+                raw = self._get(url)
+                if check and hashlib.sha1(raw).hexdigest() != h:
+                    err = HashMismatch(f"{url}: SHA-1 of the downloaded object differs from its name")
+                    continue
+                return zlib.decompress(raw)
             except urllib.error.HTTPError as e:
                 if e.code < 500 and e.code != 404:
                     raise
@@ -132,23 +156,45 @@ class Repo:
             return db, (p1, p2), row
 
     def read(self, path: str) -> bytes:
-        """The bytes of one file (absolute path inside the repository); size checked against the catalog."""
+        """The bytes of one regular file (absolute path inside the repository); content hashes and the size are
+        checked against the catalog. ValueError for a directory or a symlink."""
         db, key, (h, size, flags) = self._lookup(path)
+        flags = flags or 0
+        if flags & (FLAG_DIR | FLAG_LINK):
+            raise ValueError(f"{self.repo}{path}: a directory or symlink, not a regular file")
         chunks = db.execute("SELECT offset, hash FROM chunks WHERE md5path_1=? AND md5path_2=? ORDER BY offset",
                             key).fetchall()
+        if not chunks and not h:
+            if size == 0:
+                return b""
+            raise ValueError(f"{self.repo}{path}: no content hash in the catalog (a directory or symlink?)")
+        verify = (flags & FLAG_HASH_MASK) >> FLAG_HASH_SHIFT == 0   # other algorithms: not verified (SHA-1 only)
         if chunks:
-            data = b"".join(self._object(ch.hex(), "P") for _, ch in chunks)
+            data = b"".join(self._object(ch.hex(), "P", verify) for _, ch in chunks)
         else:
-            data = self._object(h.hex())
+            data = self._object(h.hex(), verify=verify)
         if len(data) != size:
             raise IOError(f"{path}: got {len(data)} bytes, catalog says {size}")
         return data
 
     def fetch(self, path: str, out: str) -> str:
-        """Write one file to `out` (parent directories created); returns `out`."""
-        os.makedirs(os.path.dirname(out) or ".", exist_ok=True)
-        with open(out, "wb") as f:
-            f.write(self.read(path))
+        """Write one file to `out` (parent directories created); returns `out`. The file is read completely first and
+        then written to a temporary file that replaces `out`, so a failed read or write leaves no partial output."""
+        data = self.read(path)
+        directory = os.path.dirname(out) or "."
+        os.makedirs(directory, exist_ok=True)
+        tmp = os.path.join(directory, f".{os.path.basename(out)}.{os.getpid()}.{uuid.uuid4().hex[:8]}.tmp")
+        try:
+            fd = os.open(tmp, os.O_WRONLY | os.O_CREAT | os.O_EXCL, 0o666)
+            with os.fdopen(fd, "wb") as f:
+                f.write(data)
+            os.replace(tmp, out)
+        except BaseException:
+            try:
+                os.unlink(tmp)
+            except OSError:
+                pass
+            raise
         return out
 
     def close(self) -> None:
