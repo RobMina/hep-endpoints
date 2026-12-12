@@ -10,13 +10,19 @@ Experiment-neutral adapters for running batch jobs on HEP compute endpoints from
 | `slurm_ssh` | `hependpoints.slurm_ssh` | any Slurm cluster reachable with `ssh <host>` (key or Kerberos) |
 | `eaf` | `hependpoints.eaf` | Fermilab EAF: the user's JupyterHub server on an A100 MIG slice, driven with a hub token |
 | `jobsub` | `hependpoints.jobsub` | the FNAL grid through jobsub_lite, from a host that has the `jobsub_*` commands |
+| `iri` | `hependpoints.iri` | a facility's DOE IRI API (PSI/J jobs and file operations over HTTPS with a bearer token) |
 
-The package is standard-library only (the EAF terminal needs the optional `websocket-client`, extra `eaf`). It holds
+and helpers around them: a detached per-point worker, a sized GPU-request gate and a generic MCP tool server for agent
+tool servers (`pointworker`, `gpugate`, `mcpserver`), and a single-file CVMFS fetch over HTTP (`cvmfs`).
+
+The package is standard-library only (the EAF terminal needs the optional `websocket-client`, extra `eaf`; the MCP
+tool server needs the MCP SDK, extra `mcp`). It holds
 no experiment names, site paths, user names or accounts: every site setting comes from arguments or `HEPEP_*`
 environment variables, and the experiment package supplies its job environment through hooks.
 
 Provenance and users: the interface, the Slurm and EAF adapters, the durable submission intents, source snapshots
-and artifact bindings were extracted from `mu2e-fastsim-core` (commit 27bd922) and generalized (see NOTICE). The
+and artifact bindings were extracted from `mu2e-fastsim-core` (commit 27bd922), the point worker, GPU gate, MCP
+server scaffold, CVMFS fetch and IRI driver from `mu2e-fastsim` (commit 6bdf5392), and generalized (see NOTICE). The
 intended users are experiment packages such as mu2e-fastsim-core, bdnmc-nova and bdnmc-dune, which depend on this
 package and keep their own settings.
 
@@ -27,10 +33,10 @@ python -m pip install -e '.[test]'        # add ,eaf for the EAF terminal client
 python -m pytest -q
 ```
 
-The tests run offline: Slurm, the JupyterHub and the grid are fakes (the jobsub tests put stand-in `jobsub_*` and
-`ifdh` commands on `PATH` and run the rendered job in a local bash). CI (`.github/workflows/ci.yml`) runs the same
-`pytest` on every push to main and every pull request, on Python 3.10 to 3.14 (ubuntu-24.04); it needs no
-network site, credentials, Kerberos, jobsub or ssh.
+The tests run offline: Slurm, the JupyterHub, the grid, the IRI API and the Stratum-1 are fakes (the jobsub tests put
+stand-in `jobsub_*` and `ifdh` commands on `PATH` and run the rendered job in a local bash). CI
+(`.github/workflows/ci.yml`) runs the same `pytest` on every push to main and every pull request, on Python 3.10 to 3.14
+(ubuntu-24.04); it needs no network site, credentials, Kerberos, jobsub or ssh.
 
 ## The interface
 
@@ -137,6 +143,47 @@ and `--gpu`. `stage_file(src, kind, name, sha256, size)` copies a pinned submit-
 that run a shipped SIF with the worker's Apptainer, unpacking it to a sandbox where /dev/fuse is missing. Details, the
 job layout and what has been run against a real schedd: [docs/jobsub.md](docs/jobsub.md).
 
+### `iri`
+
+| Argument | Variable | Meaning |
+|---|---|---|
+| `api_url` | `HEPEP_IRI_API_URL` | base URL of the facility's IRI API (required) |
+| `openapi` | `HEPEP_IRI_OPENAPI` | URL or file of its OpenAPI document (default `<api_url>/openapi.json`) |
+| `token_file` | `HEPEP_IRI_TOKEN_FILE` | bearer token file, mode 600 |
+| `token_command` | `HEPEP_IRI_TOKEN_COMMAND` | command printing the token (last line of stdout), run per request |
+| `compute_resource` | `HEPEP_IRI_COMPUTE_RESOURCE` | resource id of the compute system |
+| `storage_resource` | `HEPEP_IRI_STORAGE_RESOURCE` | resource id of the filesystem holding the job directories |
+| `workdir` | `HEPEP_IRI_WORKDIR` | job directories on that filesystem (endpoint; required) |
+| `account`, `queue` | `HEPEP_IRI_ACCOUNT`, `HEPEP_IRI_QUEUE` | PSI/J `attributes.account`, `queue_name` |
+| `max_minutes` | `HEPEP_IRI_MAX_MINUTES` | admission cap on the wall time |
+
+Also `custom_attributes` (PSI/J `attributes.custom_attributes`) and `job_resources` (`Resources` -> PSI/J `resources`;
+default one node, one process with the requested cores and GPUs). The client calls operations by OpenAPI
+`operationId`, so it follows a facility's paths and API versions; scripts travel inline (base64 in `bash -c`), and
+`fetch` copies text outputs with `ls` and `view`. `python -m hependpoints.iri {submit,state,wait,cancel,cat,ls,inline}`
+drives the API by hand. See [docs/iri.md](docs/iri.md).
+
+## Agent tool servers and CVMFS
+
+- `hependpoints.pointworker`: a detached worker per point (a named group of jobs): it submits the jobs once, polls
+  them (keeping a backend's per-poll work, such as input streaming, alive without the client), fetches the outputs of
+  completed jobs and writes a heartbeat (`<root>/mcp_workers/<name>.json`) after each round, under a per-point
+  `flock`, until every job is done or `max_hours`. `main(argv, make_backend, ...)` is the worker command line;
+  defaults `HEPEP_WORKER_POLL_S` (30) and `HEPEP_WORKER_MAX_H` (48), or the caller's variable names.
+- `hependpoints.gpugate`: `request_size(jobs, gpus, minutes, expected)` sizes a GPU request (GPU-hours at the wall
+  limits and expected); `GpuGate(cap_var="HEPEP_GPU_HOURS_CAP").check(size, allow, dry_run)` returns None or a
+  `Refusal` (`error` when GPU jobs are off or the request exceeds the site cap, `needs_approval` without the approval
+  flag), with the size in its metadata.
+- `hependpoints.mcpserver`: publishes the functions in each tool module's `__all__` (named in
+  `[tool.mcp-server] tool_modules` of a pyproject.toml) as MCP tools (MCP SDK 1.x or 2.x, extra `mcp`), and
+  `load_site_env` reads a site file of `NAME=value` lines.
+- `hependpoints.cvmfs`: `Repo(repo).fetch(path, out)` or `python -m hependpoints.cvmfs <repo> <path> <out>` reads one
+  file of a CVMFS repository from a Stratum-1 over HTTP (catalog walk, nested catalogs, chunked files, retries with
+  backoff, fallback to the other servers). Servers: `--server`, `HEPEP_CVMFS_SERVERS` (comma-separated), else the
+  public Open Science Grid Stratum-1 replicas.
+
+Details: [docs/agent-tools.md](docs/agent-tools.md).
+
 ## Plugging in an experiment
 
 The endpoints never know the experiment. The experiment package supplies:
@@ -165,7 +212,17 @@ The endpoints never know the experiment. The experiment package supplies:
    deleted by the job's EXIT trap, which writes a receipt (`require_receipt` refuses results without it). The job-side
    shell fragments (inbox, wait, trap, node-shared cache with flock'ed holders) are rendered from the experiment's
    prefixes, lock names, budgets and output variable; the controller side is a stream driver (`StreamedTask`), a
-   cross-process cap on ssh channels (`ChannelSlots`) and the wait-budget formula. See [docs/staging.md](docs/staging.md).
+   cross-process cap on ssh channels (`ChannelSlots`) and the wait-budget formula. See
+   [docs/staging.md](docs/staging.md).
+7. **An evaluator kit** (`hependpoints.kit`): named task templates rendered to jobs behind six contract methods
+   (`submit`, `status`, `results`, `check`, `describe`, `cancel`), with digest-bound idempotent requests, typed
+   parameter admission (`hependpoints.parameters`), a metric-availability contract (`hependpoints.capabilities`) and a
+   sha256-pinned file handoff with consumption proof (`hependpoints.handoff`). `make_server` exposes a kit as an MCP
+   stdio server. Tasks from other packages are found through an entry-point group the experiment names
+   (`hependpoints.plugins.TaskPlugins`). See [docs/kit.md](docs/kit.md).
+8. **A shared worker** (`hependpoints.dirqueue`): many short jobs hand requests to one resident worker through a
+   directory queue (atomic claims, orphan requeue, pinned-input check, idle and wall guards); the experiment supplies
+   the batch runner. See [docs/agent-tools.md](docs/agent-tools.md).
 
 ## Example
 
@@ -195,6 +252,9 @@ The same script runs on the grid with `JobsubEndpoint(environment=env, image=...
 - [docs/jobsub.md](docs/jobsub.md): the jobsub endpoint, its job layout, and what has been checked on a real grid
 - [docs/artifact-bindings.md](docs/artifact-bindings.md): snapshots, pinned inputs and image checks
 - [docs/staging.md](docs/staging.md): streamed inputs, copy-compute-delete and the deletion receipt
+- [docs/kit.md](docs/kit.md): the evaluator kit, parameters, capabilities, file handoff and task plugins
+- [docs/iri.md](docs/iri.md): the IRI client, endpoint and command line; what the API varies by facility
+- [docs/agent-tools.md](docs/agent-tools.md): point worker, GPU gate, MCP server, directory queue, CVMFS fetch
 
 License: Apache-2.0 (LICENSE, NOTICE).
 
