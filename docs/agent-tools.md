@@ -12,7 +12,8 @@ the caller staying connected. A tool server starts one detached worker per point
 4. writes a heartbeat (`<root>/mcp_workers/<name>.json`) after each round, which the server reads instead of polling.
 
 It holds `<root>/mcp_workers/<name>.lock` (flock) for its lifetime, so there is at most one worker per point, and
-ends when every job is terminal and fetched or after `max_hours`. The backend (`PointBackend`) is the caller's.
+ends when every job is terminal and fetched or after `max_hours`. A backend error in one round is recorded in the
+heartbeat and the worker carries on; `max_errors` (3) failed rounds in a row end it with phase `error`. The backend (`PointBackend`) is the caller's.
 Defaults: `HEPEP_WORKER_POLL_S` (30) and `HEPEP_WORKER_MAX_H` (48), or the caller's variable names.
 
 ## GPU gate (`hependpoints.gpugate`)

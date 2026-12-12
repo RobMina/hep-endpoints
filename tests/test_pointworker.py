@@ -5,6 +5,7 @@ import os
 import subprocess
 import sys
 import textwrap
+import threading
 from pathlib import Path
 
 from hependpoints import pointworker as W
@@ -13,15 +14,17 @@ from hependpoints import pointworker as W
 class Backend:
     """Jobs complete after `rounds` status calls; handles in `fail` fail, in `bad_results` fail their fetch."""
 
-    def __init__(self, root, points, rounds=2, fail=(), bad_results=(), submit_error=None):
+    def __init__(self, root, points, rounds=2, fail=(), bad_results=(), submit_error=None, status_errors=0):
         self.root, self.points, self.rounds = Path(root), points, rounds
         self.fail, self.bad_results, self.submit_error = set(fail), set(bad_results), submit_error
         self.submits, self.polls, self.fetched = [], {}, []
+        self.status_errors, self.submit_calls = status_errors, 0
 
     def load_point(self, name):
         return self.points.get(name)
 
     def submit(self, handle, params, files):
+        self.submit_calls += 1
         if self.submit_error:
             raise RuntimeError(self.submit_error)
         self.submits.append((handle, params, files))
@@ -30,6 +33,9 @@ class Backend:
         return {"job_id": f"id-{handle}"} if any(h == handle for h, _, _ in self.submits) else {}
 
     def status(self, handle):
+        if self.status_errors:
+            self.status_errors -= 1
+            raise ConnectionError("backend unreachable")
         n = self.polls[handle] = self.polls.get(handle, 0) + 1
         if n < self.rounds:
             return {"state": "working", "message": "queued"}
@@ -86,10 +92,18 @@ def test_one_worker_per_point(tmp_path):
     be = Backend(tmp_path, {"p": point("p.a")})
     held = W.try_lock(tmp_path, "p")
     assert held is not None and W.alive(tmp_path, "p")
-    assert W.run("p", be, once=True) == 0
+    assert W.run("p", be, once=True, lock_wait_s=0.01) == 0
     assert W.read_heartbeat(tmp_path, "p") == {} and not be.submits
     held.close()
     assert not W.alive(tmp_path, "p")
+
+
+def test_a_lock_released_meanwhile_is_taken(tmp_path):
+    be = Backend(tmp_path, {"p": point("p.a")}, rounds=1)
+    held = W.try_lock(tmp_path, "p")
+    threading.Timer(0.3, held.close).start()                           # an ending worker lets go
+    assert W.run("p", be, poll_s=0, lock_attempts=50, lock_wait_s=0.05) == 0
+    assert be.submits and W.read_heartbeat(tmp_path, "p")["phase"] == "done"
 
 
 def test_once_and_unknown_point(tmp_path):
@@ -101,10 +115,35 @@ def test_once_and_unknown_point(tmp_path):
 
 def test_submit_error_is_recorded(tmp_path, capsys):
     be = Backend(tmp_path, {"p": point("p.a")}, submit_error="seed 13 refused")
-    assert W.run("p", be) == 1
+    assert W.run("p", be, poll_s=0) == 1
     hb = W.read_heartbeat(tmp_path, "p")
-    assert hb["phase"] == "error" and hb["error"] == "RuntimeError: seed 13 refused"
+    assert hb["phase"] == "error" and hb["error"] == "RuntimeError: seed 13 refused" and hb["failed_rounds"] == 3
+    assert be.submit_calls == 3                                         # max_errors rounds, then it gives up
     assert "seed 13 refused" in capsys.readouterr().err
+
+
+def test_transient_backend_errors_are_survived(tmp_path):
+    be = Backend(tmp_path, {"p": point("p.a")}, rounds=1, status_errors=2)
+    assert W.run("p", be, poll_s=0) == 0
+    hb = W.read_heartbeat(tmp_path, "p")
+    assert hb["phase"] == "done" and hb["error"] is None and "failed_rounds" not in hb
+    assert hb["jobs"]["p.a"]["fetched"] is True
+    be = Backend(tmp_path, {"q": point("q.a")}, rounds=1, status_errors=1)
+    assert W.run("q", be, once=True) == 0                              # the error is in the heartbeat meanwhile
+    hb = W.read_heartbeat(tmp_path, "q")
+    assert hb["phase"] == "tracking" and hb["error"] == "ConnectionError: backend unreachable"
+    assert hb["failed_rounds"] == 1
+    be = Backend(tmp_path, {"r": point("r.a")}, rounds=1, status_errors=5)
+    assert W.run("r", be, poll_s=0, max_errors=2) == 1
+    assert W.read_heartbeat(tmp_path, "r")["phase"] == "error"
+
+
+def test_an_unreadable_heartbeat_is_a_fresh_start(tmp_path):
+    W.heartbeat_path(tmp_path, "p").parent.mkdir(parents=True)
+    W.heartbeat_path(tmp_path, "p").write_text("{not json")
+    be = Backend(tmp_path, {"p": point("p.a")}, rounds=1)
+    assert W.run("p", be, poll_s=0) == 0
+    assert W.read_heartbeat(tmp_path, "p")["starts"] == 1
 
 
 def test_expires(tmp_path):
@@ -122,10 +161,12 @@ def test_subdir_and_paths(tmp_path):
 
 
 def test_worker_process_from_its_command_line(tmp_path):
-    """main() with the caller's backend factory, poll and lifetime variables, run as a real process."""
+    """main() with the caller's backend factory, poll and lifetime variables, run as a real process. The job never
+    ends, so the worker stops only by the caller's lifetime (MY_H; the default is 48 h), and its status calls are the
+    caller's poll interval apart (MY_POLL; the default is 30 s)."""
     (tmp_path / "pkg").mkdir()
     (tmp_path / "pkg" / "myworker.py").write_text(textwrap.dedent("""
-        import json, sys
+        import json, sys, time
         from pathlib import Path
         from hependpoints import pointworker
 
@@ -139,7 +180,9 @@ def test_worker_process_from_its_command_line(tmp_path):
             def job_record(self, h):
                 return {"job_id": "7"}
             def status(self, h):
-                return {"state": "completed"}
+                with open(self.root / "polls.txt", "a") as f:
+                    f.write(f"{time.time()}\\n")
+                return {"state": "working"}
             def stream_state(self, t, h):
                 return {}
             def results(self, h):
@@ -149,11 +192,14 @@ def test_worker_process_from_its_command_line(tmp_path):
             sys.exit(pointworker.main(None, B, prog="python -m myworker", poll_var="MY_POLL", max_hours_var="MY_H"))
         """))
     env = dict(os.environ, PYTHONPATH=os.pathsep.join([str(tmp_path / "pkg"), str(Path(W.__file__).parents[1])]),
-               MY_POLL="0.01", MY_H="1")
+               MY_POLL="0.25", MY_H=str(1.5 / 3600))                   # 1.5 s
     r = subprocess.run([sys.executable, "-m", "myworker", "--state-dir", str(tmp_path / "st"), "--point", "q"],
                        env=env, capture_output=True, text=True, timeout=60)
-    assert r.returncode == 0, r.stderr
+    assert r.returncode == 3, r.stderr                                  # expired: MY_H took effect
     hb = W.read_heartbeat(tmp_path / "st", "q")
-    assert hb["phase"] == "done" and hb["jobs"]["q.j"] == {"dtype": None, "task": "t", "job_id": "7",
-                                                          "state": "completed", "message": "", "fetched": True}
+    assert hb["phase"] == "expired" and hb["jobs"]["q.j"] == {"dtype": None, "task": "t", "job_id": "7",
+                                                             "state": "working", "message": ""}
     assert hb["pid"] != os.getpid()
+    polls = [float(x) for x in (tmp_path / "st" / "polls.txt").read_text().split()]
+    gaps = [b - a for a, b in zip(polls, polls[1:])]
+    assert len(polls) >= 3 and all(0.2 <= g < 5 for g in gaps), gaps   # MY_POLL took effect

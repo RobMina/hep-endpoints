@@ -12,7 +12,9 @@ own session, and the worker does everything that needs that process:
      polling the backend itself.
 
 It holds ``<root>/mcp_workers/<name>.lock`` (flock) for its lifetime, so there is at most one worker per point; a
-second one exits at once. It ends when every job is terminal and fetched, or after ``max_hours``.
+second one exits after a short retry (a worker that is just ending releases the lock). It ends when every job is
+terminal and fetched, or after ``max_hours``. A backend error in one round is recorded in the heartbeat (``error``,
+``failed_rounds``) and the worker carries on; ``max_errors`` failed rounds in a row end it with phase ``error``.
 
 The backend (:class:`PointBackend`) is the caller's: its ``root`` directory, the point records (``load_point``) and
 the job calls. A point record is ``{"jobs": [{"handle", "task", "params", "dtype"?}, ...], "files": [...]}``.
@@ -113,22 +115,40 @@ def done(job: Dict[str, Any]) -> bool:
 
 
 def run(name: str, backend: PointBackend, poll_s: float = 30.0, max_hours: float = 48.0, once: bool = False,
-        handle_sigterm: bool = False, subdir: str = WORKERS) -> int:
+        handle_sigterm: bool = False, subdir: str = WORKERS, *, max_errors: int = 3, lock_attempts: int = 5,
+        lock_wait_s: float = 0.2) -> int:
     """Run the worker of point ``name``. Returns an exit code: 0 done (or another worker holds the point, or
-    ``once``), 1 error (recorded in the heartbeat), 2 no such point, 3 expired after ``max_hours``.
-    ``handle_sigterm``: record a polite stop in the heartbeat (the worker process; not for in-process callers)."""
+    ``once``), 1 error (``max_errors`` failed rounds in a row; recorded in the heartbeat), 2 no such point, 3 expired
+    after ``max_hours``. ``handle_sigterm``: record a polite stop in the heartbeat (the worker process; not for
+    in-process callers). The point's lock is tried ``lock_attempts`` times ``lock_wait_s`` apart."""
     root = backend.root
     lock = try_lock(root, name, subdir)
+    for _ in range(lock_attempts - 1):
+        if lock is not None:
+            break
+        time.sleep(lock_wait_s)                      # a worker that is just ending may still hold it
+        lock = try_lock(root, name, subdir)
     if lock is None:
         return 0                                     # another worker has the point
+    try:
+        return _run(name, backend, root, poll_s, max_hours, once, handle_sigterm, subdir, max_errors)
+    finally:
+        lock.close()
+
+
+def _run(name, backend, root, poll_s, max_hours, once, handle_sigterm, subdir, max_errors) -> int:
     record = backend.load_point(name)
     if record is None:
         return 2
+    old = read_heartbeat(root, name, subdir)          # {} when missing or unreadable
+    old = old if isinstance(old, dict) else {}
+    old_jobs = old.get("jobs") if isinstance(old.get("jobs"), dict) else {}
+    starts = old.get("starts") if isinstance(old.get("starts"), int) else 0
     hb_file = heartbeat_path(root, name, subdir)
-    old = json.loads(hb_file.read_text()) if hb_file.exists() else {}
     hb = {"name": name, "pid": os.getpid(), "host": socket.gethostname(), "started": time.time(),
-          "starts": old.get("starts", 0) + 1, "phase": "submitting", "error": None,
-          "jobs": {j["handle"]: dict(old.get("jobs", {}).get(j["handle"], {}), dtype=j.get("dtype"), task=j["task"])
+          "starts": starts + 1, "phase": "submitting", "error": None,
+          "jobs": {j["handle"]: dict(old_jobs.get(j["handle"]) if isinstance(old_jobs.get(j["handle"]), dict) else {},
+                                     dtype=j.get("dtype"), task=j["task"])
                    for j in record["jobs"]}}
 
     def beat(phase=None):
@@ -144,14 +164,16 @@ def run(name: str, backend: PointBackend, poll_s: float = 30.0, max_hours: float
     if handle_sigterm:
         signal.signal(signal.SIGTERM, stop)
     beat()
-    try:
-        files = record.get("files") or []
-        for j in record["jobs"]:
-            backend.submit(j["handle"], j["params"], files)
-            hb["jobs"][j["handle"]]["job_id"] = backend.job_record(j["handle"]).get("job_id")
-        beat("tracking")
-        deadline = time.time() + 3600 * max_hours
-        while True:
+    files = record.get("files") or []
+    deadline, failed = None, 0
+    while True:
+        try:
+            if deadline is None:                      # submit (again, after a failed round: idempotent per handle)
+                for j in record["jobs"]:
+                    backend.submit(j["handle"], j["params"], files)
+                    hb["jobs"][j["handle"]]["job_id"] = backend.job_record(j["handle"]).get("job_id")
+                deadline = time.time() + 3600 * max_hours
+                beat("tracking")
             for j in record["jobs"]:
                 h, job = j["handle"], hb["jobs"][j["handle"]]
                 if done(job):
@@ -166,23 +188,28 @@ def run(name: str, backend: PointBackend, poll_s: float = 30.0, max_hours: float
                         job["fetched"] = True
                     except Exception as exc:          # recorded; the server may retry the fetch itself
                         job["results_error"] = f"{type(exc).__name__}: {exc}"[:300]
+        except Exception as exc:                      # a transient backend error: record it, try the next round
+            failed += 1
+            hb["error"] = f"{type(exc).__name__}: {exc}"[:500]
+            hb["failed_rounds"] = failed
+            traceback.print_exc()
+            if failed >= max_errors:
+                beat("error")
+                return 1
+        else:
+            if failed:
+                failed, hb["error"] = 0, None
+                hb.pop("failed_rounds", None)
             if all(done(job) for job in hb["jobs"].values()):
                 beat("done")
                 return 0
-            if time.time() > deadline:
-                beat("expired")
-                return 3
-            beat()
-            if once:
-                return 0
-            time.sleep(poll_s)
-    except Exception as exc:
-        hb["error"] = f"{type(exc).__name__}: {exc}"[:500]
-        traceback.print_exc()
-        beat("error")
-        return 1
-    finally:
-        lock.close()
+        if deadline is not None and time.time() > deadline:
+            beat("expired")
+            return 3
+        beat()
+        if once:
+            return 0
+        time.sleep(poll_s)
 
 
 def main(argv: Optional[list], make_backend: Callable[[str], PointBackend], prog: str = "python -m <module>",
