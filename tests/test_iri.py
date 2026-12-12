@@ -429,7 +429,7 @@ def test_cli_wait(capsys, monkeypatch):
     assert I.wait(c, "compute-1", "7.pbs", 280, clock=lambda: t[0], sleep=sleep, out=out) == "completed 0"
     lines = out.getvalue().splitlines()
     assert [ln.split(" ", 1)[1] for ln in lines] == ["queued None", "queued None", "completed 0"]
-    fac.jobs["7.pbs"].update(state="active")
+    fac.jobs["7.pbs"].update(state="active", exit_code=None)          # a running job has no exit code
     out = io.StringIO()
     assert I.wait(c, "compute-1", "7.pbs", 20, clock=lambda: t[0], sleep=lambda s: t.__setitem__(0, t[0] + s),
                   out=out) == "active None"

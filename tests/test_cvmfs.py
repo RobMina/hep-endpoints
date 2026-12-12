@@ -78,11 +78,11 @@ def _catalog(entries, nested=(), chunks=()):
     db.execute("CREATE TABLE catalog (md5path_1 INTEGER, md5path_2 INTEGER, hash BLOB, size INTEGER, flags INTEGER)")
     db.execute("CREATE TABLE nested_catalogs (path TEXT, sha1 TEXT)")
     db.execute("CREATE TABLE chunks (md5path_1 INTEGER, md5path_2 INTEGER, offset INTEGER, hash BLOB)")
-    for path, h, size in entries:
-        db.execute("INSERT INTO catalog VALUES (?,?,?,?,4)", (*_key(path), h, size))
+    for name, h, size in entries:            # (not `path`: that is the SQLite file read back below)
+        db.execute("INSERT INTO catalog VALUES (?,?,?,?,4)", (*_key(name), h, size))
     db.executemany("INSERT INTO nested_catalogs VALUES (?,?)", list(nested))
-    for path, off, h in chunks:
-        db.execute("INSERT INTO chunks VALUES (?,?,?,?)", (*_key(path), off, h))
+    for name, off, h in chunks:
+        db.execute("INSERT INTO chunks VALUES (?,?,?,?)", (*_key(name), off, h))
     db.commit()
     db.close()
     with open(path, "rb") as f:

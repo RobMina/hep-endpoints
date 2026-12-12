@@ -257,7 +257,9 @@ def test_handoff_end_to_end(ep, tmp_path):
     ep.outputs["s"] = {"metrics.json": json.dumps({"score": 0.5}), "log.txt": "ok\n"}
     r = kit.results("s")
     assert r["files"][0]["sha256"] == ref["sha256"] and r["files"][0]["uri"].endswith("/card.txt")
-    assert [f["name"] for f in r["metadata"]["diagnostic_files"]] == ["card.txt", "log.txt", "metrics.json"]
+    # every text output is a diagnostic, the handoff proof the job wrote included
+    assert [f["name"] for f in r["metadata"]["diagnostic_files"]] == ["card-proof.json", "card.txt", "log.txt",
+                                                                      "metrics.json"]
     assert r["metadata"]["card"]["sha256"] == ref["sha256"]
     downstream = r["files"][0]
     assert kit.check("s2", {"task": "scan", "seed": 2}, [], [downstream])["ok"]
