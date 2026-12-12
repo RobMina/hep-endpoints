@@ -102,16 +102,17 @@ def test_unfilled_placeholder_and_resource_policy(ep, tmp_path):
 
 
 def test_render_is_one_pass_over_the_template(ep, tmp_path):
-    """A value that looks like a placeholder is substituted as text: never expanded, never unquoted."""
-    specs = {"a": P.enum("@p_b@", "@handoff_setup@", "plain"), "b": P.enum("$(id)", "x")}
+    """A value that looks like a placeholder is substituted as text: never expanded, so never unquoted. (Before,
+    'x @p_b@' became 'x '$(id)'' after the second replacement: $(id) outside the quotes.)"""
+    specs = {"a": P.enum("x @p_b@", "@handoff_setup@", "plain"), "b": P.enum("$(id)", "x")}
     tasks = {"t": Task(params=("a", "b"), metrics=("m",), resources=Resources(), body="run @p_a@ @p_b@\n"),
              "h": Task(params=("a", "b"), metrics=("m",), resources=Resources(),
                        body="@handoff_setup@run @p_a@ @p_b@ @other@\n")}
     kit = Kit(ep, tmp_path, tasks=tasks, schema=lambda task, names: {k: specs[k] for k in names})
-    body, _ = kit.render({"task": "t", "a": "@p_b@", "b": "$(id)"})
-    assert body == "run '@p_b@' '$(id)'\n"
+    body, _ = kit.render({"task": "t", "a": "x @p_b@", "b": "$(id)"})
+    assert body == "run 'x @p_b@' '$(id)'\n"
     body, _ = kit.render({"task": "h", "a": "@handoff_setup@", "b": "x"})
-    assert body == "run '@handoff_setup@' x @other@\n"             # unknown tokens stay as they are
+    assert body == "run @handoff_setup@ x @other@\n"               # literal; unknown tokens stay as they are
     body, _ = kit.render({"task": "t", "a": "plain", "b": "x"})
     assert body == "run plain x\n"
 
