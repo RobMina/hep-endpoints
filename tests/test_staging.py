@@ -297,7 +297,9 @@ def run_job(tmp_path, body, ready=True, squeue=None, job_id=None):
     if squeue is not None:
         bindir = tmp_path / "bin"
         bindir.mkdir(exist_ok=True)
-        (bindir / "squeue").write_text("#!/bin/bash\n" + squeue)
+        guard = ('[[ " $* " == *" -a "* && " $* " == *" -t all "* && " $* " == *" -u $(id -un) "* '
+                 '&& " $* " == *" -o %A "* ]] || { echo "unexpected squeue $*" >&2; exit 2; }\n')
+        (bindir / "squeue").write_text("#!/bin/bash\n" + guard + squeue)
         (bindir / "squeue").chmod(0o755)
         env["PATH"] = f"{bindir}:{env['PATH']}"
     return subprocess.run(["bash", "-c", body], env=env, capture_output=True, text=True, timeout=60), out
@@ -399,6 +401,38 @@ def test_trap_records_a_failed_deletion(tmp_path):
             S.require_receipt(out, "h")
 
 
+@pytest.mark.skipif(os.geteuid() == 0, reason="root deletes a read-only directory anyway")
+def test_trap_records_a_deletion_that_rm_could_not_finish(tmp_path):
+    out, d = tmp_path / "out", tmp_path / "d"
+    out.mkdir()
+    (d / "ro").mkdir(parents=True)
+    (d / "ro" / "f").write_text("x")
+    (d / "ro").chmod(0o500)
+    try:
+        env = {**os.environ, "HEPEP_OUT": str(out), "L": str(d)}
+        r = subprocess.run(["bash", "-c", S.cleanup_trap() + "exit 0\n"], env=env, capture_output=True, text=True)
+        assert r.returncode == 0 and f"cleanup failed: {d}" in (out / "cleanup.txt").read_text()
+    finally:
+        (d / "ro").chmod(0o700)
+
+
+@pytest.mark.skipif(not HAS_FLOCK, reason="needs flock(1)")
+def test_set_e_and_set_u_do_not_cut_the_trap_short(tmp_path):
+    body = "set -eu\n" + job(tmp_path)
+    user = os.environ.get("USER", "")
+    holders = tmp_path / "shm" / f"cache_{user}_key" / "holders"
+    holders.mkdir(parents=True)
+    (holders / "5").write_text("")                          # another job still holds the cache: release returns early
+    r, out = run_job(tmp_path, body, squeue='printf "5\\n7\\n"\n', job_id=7)
+    assert r.returncode == 0, r.stderr
+    assert f"deleted {tmp_path / 'jobtmp'}" in (out / "cleanup.txt").read_text() and not (tmp_path / "jobtmp").exists()
+    env = {**os.environ, "HEPEP_OUT": str(out)}
+    env.pop("L", None)
+    r = subprocess.run(["bash", "-c", "set -u\n" + S.cleanup_trap() + "exit 0\n"], env=env, capture_output=True,
+                       text=True)
+    assert "cleanup failed: " in (out / "cleanup.txt").read_text().splitlines()[-1]
+
+
 def test_strict_trap_keeps_exit_code_and_refuses_a_false_receipt(tmp_path):
     out = tmp_path / "out"
     out.mkdir()
@@ -410,9 +444,9 @@ def test_strict_trap_keeps_exit_code_and_refuses_a_false_receipt(tmp_path):
 
 def test_fragment_text():
     assert S.cleanup_trap("L", "X_OUT", first="rel; ") == (
-        "trap 'rel; if [ -n \"$L\" ] && rm -rf -- \"$L\" && [ ! -e \"$L\" ]; "
-        "then echo \"$(date -Is) $(hostname) deleted $L\" >> \"$X_OUT/cleanup.txt\"; "
-        "else echo \"$(date -Is) $(hostname) cleanup failed: $L\" >> \"$X_OUT/cleanup.txt\"; fi' EXIT\n")
+        "trap 'rel; if [ -n \"${L-}\" ] && rm -rf -- \"${L-}\" && [ ! -e \"${L-}\" ]; "
+        "then echo \"$(date -Is) $(hostname) deleted ${L-}\" >> \"$X_OUT/cleanup.txt\"; "
+        "else echo \"$(date -Is) $(hostname) cleanup failed: ${L-}\" >> \"$X_OUT/cleanup.txt\"; fi' EXIT\n")
     assert S.cleanup_trap("L", strict=True).endswith('rc=7; fi; exit "$rc"\' EXIT\n')
     assert S.inbox_shell(("$L",), "X_OUT") == 'echo "$(hostname) $L" > "$(dirname "$X_OUT")/inbox"\n'
     assert S.wait_record_shell("X_OUT") == 'echo "{\\"input_wait_s\\": $((SECONDS-tw))}" > "$X_OUT/wait.json"\n'

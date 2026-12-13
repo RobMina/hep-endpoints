@@ -63,10 +63,11 @@ def cleanup_trap(dir_var: str = "L", out_var: str = DEFAULT_OUT_VAR, receipt: st
     text run before the deletion (e.g. ``"cache_release; "``). The line says ``deleted $<dir_var>`` only when the
     directory is really gone; otherwise (deletion failed, or the variable is empty) it says ``cleanup failed``, which
     require_receipt refuses. strict: the job then also exits 7; otherwise it keeps its own exit code."""
-    d, r = f'"${dir_var}"', f'"${out_var}/{receipt}"'
+    v = f"${{{dir_var}-}}"                       # set -u safe
+    d, r = f'"{v}"', f'"${out_var}/{receipt}"'
     stamp = 'echo "$(date -Is) $(hostname)'
     gone = f'[ -n {d} ] && rm -rf -- {d} && [ ! -e {d} ]'
-    ok, bad = f'{stamp} deleted ${dir_var}" >> {r}', f'{stamp} {CLEANUP_FAILED}: ${dir_var}" >> {r}'
+    ok, bad = f'{stamp} deleted {v}" >> {r}', f'{stamp} {CLEANUP_FAILED}: {v}" >> {r}'
     if strict:
         return f"trap 'rc=$?; {first}if {gone}; then {ok}; else {bad}; rc=7; fi; exit \"$rc\"' EXIT\n"
     return f"trap '{first}if {gone}; then {ok}; else {bad}; fi' EXIT\n"
@@ -85,25 +86,26 @@ def node_cache_shell(cache: str, lock: str, hold: str = "cache_hold", release: s
     `hold` exits the job with 3 unless ``$S`` and ``$LOCK`` are this user's own, not symbolic links, and ``$S`` is a
     directory (it is made mode 700): another user who made the name first in a shared directory gets nothing, and
     `release` does nothing unless `hold` succeeded (variable ``<hold>_ok``). Holders
-    are pruned only from one squeue listing of this user's jobs that succeeded and lists this job, so a failing squeue
-    (or a run outside Slurm, J=0) prunes nothing rather than every holder."""
+    are pruned only from one squeue listing of this user's jobs (all partitions and states) that succeeded and lists
+    this job, so a failing squeue (or a run outside Slurm, J=0) prunes nothing rather than every holder. `release`
+    always returns 0, so a calling script's ``set -e`` does not cut its EXIT trap short."""
     dirs = "".join(f' "$S/{d}"' for d in subdirs)
     held, own = f"{hold}_ok", '[ ! -L "$LOCK" ] && { [ ! -e "$LOCK" ] || [ -O "$LOCK" ]; }'
     refuse = f'{{ echo "{label}: cannot hold $S (not a private directory of this user, or no lock)"; exit 3; }}'
     return (f'S={cache}; LOCK={lock}; J=${{SLURM_JOB_ID:-0}}; {held}=\n'
             f'{hold}() {{ {own} || {refuse}\n'
-            f'  ( flock 9; [ -O "$LOCK" ] && [ ! -L "$LOCK" ] && [ ! -L "$S" ] || exit 3\n'
+            f'  ( flock 9 || exit 3; [ -O "$LOCK" ] && [ ! -L "$LOCK" ] && [ ! -L "$S" ] || exit 3\n'
             '  mkdir -p -m 700 "$S" && [ -d "$S" ] && [ ! -L "$S" ] && [ -O "$S" ] && chmod 700 "$S" '
             f'&& mkdir -p "$S/holders"{dirs} || exit 3\n'
-            '  q=$(squeue -h -u "$(id -un)" -o %A 2>/dev/null) && printf \'%s\\n\' $q | grep -qx -- "$J" && '
+            '  q=$(squeue -a -h -t all -u "$(id -un)" -o %A 2>/dev/null) && printf \'%s\\n\' $q | grep -qx -- "$J" && '
             'for h in "$S"/holders/*; do [ -e "$h" ] || continue; '
             'printf \'%s\\n\' $q | grep -qx -- "${h##*/}" || rm -f -- "$h"; done\n'
             f'  touch "$S/holders/$J" ) 9>>"$LOCK" || {refuse}; {held}=1; }}\n'
-            f'{release}() {{ [ -n "${held}" ] || return 0; ( flock 9; rm -f "$S/holders/$J"; '
+            f'{release}() {{ [ -n "${held}" ] || return 0; ( flock 9 || exit 0; rm -f "$S/holders/$J"; '
             '[ -z "$(ls -A "$S/holders" 2>/dev/null)" ] && '
             f'{{ if rm -rf -- "$S" && [ ! -e "$S" ]; then echo "$(date -Is) $(hostname) deleted {label} $S"; '
             f'else echo "$(date -Is) $(hostname) {CLEANUP_FAILED}: {label} $S"; fi >> "${out_var}/{receipt}"; }} ) '
-            '9>>"$LOCK"; }\n')
+            '9>>"$LOCK" || :; }\n')
 
 
 def cache_state_shell(var: str, ready: str) -> str:

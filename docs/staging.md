@@ -29,8 +29,9 @@ the holder files of jobs that have left the queue (`squeue`), so a killed job ca
 `release` deletes the cache and writes `deleted <label> $S` to the receipt. `hold` exits the job with 3 unless `$S`
 and the lock file belong to this user and are not symbolic links (`$S` is made mode 700), so another user who creates
 the name first in a shared directory such as `/dev/shm` never receives the inputs; `release` does nothing unless
-`hold` succeeded. Holders are pruned only from one `squeue -u <user>` listing that succeeded and lists this job, so a
-failing `squeue` (or a run outside Slurm) prunes nothing. The cache key in its path should identify
+`hold` succeeded. Holders are pruned only from one `squeue -a -t all -u <user>` listing that succeeded and lists this job, so a
+failing `squeue` (or a run outside Slurm) prunes nothing. The lock name is predictable too: another user who creates
+it first can make every `hold` on that node exit 3 (refused, never shared). The cache key in its path should identify
 the pinned input set (for example `artifacts.input_digest`), so a job only ever finds the bytes it was bound to. A
 job finding the cache ready (its inbox says `have`) streams nothing; the controller still rehashes the cache before
 it lets the job go on, and never overwrites a ready directory whose bytes differ (`StagingError`).
