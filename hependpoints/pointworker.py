@@ -225,14 +225,16 @@ def _run(name, backend, root, poll_s, max_hours, once, handle_sigterm, subdir, m
 
 def main(argv: Optional[list], make_backend: Callable[[str], PointBackend], prog: str = "python -m <module>",
          description: str = "Run the detached worker of one point.", poll_var: str = POLL_VAR,
-         max_hours_var: str = MAX_HOURS_VAR, subdir: str = WORKERS) -> int:
+         max_hours_var: str = MAX_HOURS_VAR, subdir: str = WORKERS, max_errors: int = 3) -> int:
     """The worker command line: ``--state-dir DIR --point NAME [--poll-s S] [--max-hours H]``.
     ``make_backend(state_dir)`` builds the caller's backend; ``poll_var`` / ``max_hours_var`` name the variables
-    holding the defaults (30 s, 48 h)."""
+    holding the defaults (30 s, 48 h); ``max_errors`` is passed to :func:`run` (1: the first backend error ends
+    the point)."""
     p = argparse.ArgumentParser(prog=prog, description=description)
     p.add_argument("--state-dir", required=True)
     p.add_argument("--point", required=True)
     p.add_argument("--poll-s", type=float, default=float(os.environ.get(poll_var, "30")))
     p.add_argument("--max-hours", type=float, default=float(os.environ.get(max_hours_var, "48")))
     a = p.parse_args(argv)
-    return run(a.point, make_backend(a.state_dir), a.poll_s, a.max_hours, handle_sigterm=True, subdir=subdir)
+    return run(a.point, make_backend(a.state_dir), a.poll_s, a.max_hours, handle_sigterm=True, subdir=subdir,
+               max_errors=max_errors)
