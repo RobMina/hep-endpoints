@@ -113,7 +113,9 @@ One job runs at a time on the user's single slice; later submits queue and launc
 `status` call (or `after_results`) sees the last job end, the server is stopped once `linger_s` has passed: at once
 if it already has, otherwise by a detached `stop-idle --wait` watcher, so a caller that stops polling does not leave
 the slice running.
-`python -m hependpoints.eaf {server,jobs,stop-idle,stop,whoami}` inspects or stops the server; `submit HANDLE
+`python -m hependpoints.eaf {server,jobs,stop-idle,stop,whoami}` inspects or stops the server. `profiles` lists the
+hub's spawn-form choices (`--html FILE` reads a saved spawn page, with no token), and `start KEY=VALUE ...` starts the
+server by hand with those spawner options and waits until it is ready. `submit HANDLE
 SCRIPT [--minutes M]`, `status HANDLE`, `wait HANDLE`, `fetch HANDLE DEST` and `cancel HANDLE` run an ad-hoc bash
 script as a job through the same queue (it writes its results under `$HEPEP_OUT`).
 

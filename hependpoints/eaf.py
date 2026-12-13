@@ -18,6 +18,10 @@ mount (under ``shared_prefix``), which that host reads directly: no transfer. Th
 * maps states from the files: ``job.done`` holds the exit code; no ``job.done`` and a live server is ``working``;
   no ``job.done`` and no server, or a job past its wall time, is ``failed``;
 * cancels by killing the job's process group (``job.pid``), not the server (a queued job is just dropped);
+* can also list the hub's spawn-form choices (``profiles``) and start the server by hand with chosen spawner
+  options (``start_server``); a server started that way is used by later submits, and ``stop_idle`` (a
+  ``stop-idle`` cron included) stops it like any server with no job running or queued, so start it just before
+  submitting (``stop`` stops it at once);
 * stops the server when it falls idle: ``after_results`` and ``status`` stop it once no job runs or waits and
   ``linger_s`` (default 120 s) have passed since the last job ended; ``stop_idle`` does the same at once
   (``python -m hependpoints.eaf stop-idle``, or a cron).
@@ -41,12 +45,14 @@ point the idle watcher at their own module with WATCHER_MODULE.
 from __future__ import annotations
 
 import json
+from html.parser import HTMLParser
 import os
 import shlex
 import ssl
 import sys
 import time
 import urllib.error
+import urllib.parse
 import urllib.request
 from pathlib import Path
 from typing import Callable, Dict, List, Optional, Sequence
@@ -58,6 +64,20 @@ PROFILE = "fife-sl7-unpriv-gpu-a100"
 IMAGE = "fife-al9-unpriv-htcondor-gpu-a100-{gb}gb"
 SLICE_GB = {"4g.40gb": 40, "2g.20gb": 20, "1g.10gb": 10}
 HUB = "https://analytics-hub.fnal.gov"
+
+
+class _NoRedirect(urllib.request.HTTPRedirectHandler):
+    """Never follow a redirect: urllib would resend the Authorization header to wherever it points."""
+
+    def redirect_request(self, req, fp, code, msg, headers, newurl):
+        return None
+
+
+def _open(req: urllib.request.Request, timeout: float):
+    """urlopen without redirects (a 3xx arrives as an HTTPError); replaced in tests."""
+    opener = urllib.request.build_opener(urllib.request.HTTPSHandler(context=ssl.create_default_context()),
+                                         _NoRedirect())
+    return opener.open(req, timeout=timeout)
 
 
 class HubClient:
@@ -73,16 +93,23 @@ class HubClient:
             raise EndpointError(f"eaf: {self.token_file} is readable by others; chmod 600 it")
         return open(self.token_file).read().strip()
 
-    def call(self, method: str, path: str, body: Optional[dict] = None):
+    def call(self, method: str, path: str, body: Optional[dict] = None, raw: bool = False):
+        """(HTTP status, decoded JSON body or None); with ``raw`` the body as text. Redirects are not followed (the
+        token must not travel with them): a 3xx is an EndpointError naming the target path."""
         req = urllib.request.Request(self.hub + path, method=method,
                                      data=None if body is None else json.dumps(body).encode(),
                                      headers={"Authorization": "token " + self._token(),
                                               "Content-Type": "application/json"})
         try:
-            with urllib.request.urlopen(req, timeout=self.timeout_s, context=ssl.create_default_context()) as r:
+            with _open(req, self.timeout_s) as r:
                 data = r.read()
+                if raw:
+                    return r.status, data.decode(errors="replace")
                 return r.status, (json.loads(data) if data else None)
         except urllib.error.HTTPError as e:
+            if 300 <= e.code < 400:
+                to = urllib.parse.urlsplit(e.headers.get("Location", "") if e.headers else "").path or "?"
+                raise EndpointError(f"eaf: {method} {path} -> HTTP {e.code} redirect to {to} (not followed)")
             raise EndpointError(f"eaf: {method} {path} -> HTTP {e.code}: {e.read().decode(errors='replace')[:300]}")
         except (urllib.error.URLError, TimeoutError) as e:
             raise EndpointError(f"eaf: {method} {path} failed: {e} (EAF is reachable only from the FNAL network)")
@@ -102,6 +129,12 @@ class HubClient:
     def user_name(self) -> str:
         return self.user()["name"]
 
+    def spawn_page(self) -> str:
+        """The HTML of the user's spawn page (the form whose fields are the spawner's user_options). The hub shows it
+        only while the user has no server (else it redirects to the server); on a hub without an options form,
+        opening it starts the server."""
+        return self.call("GET", f"/hub/spawn/{self.user_name()}", raw=True)[1]
+
     def send(self, line: str) -> None:
         """Type one line into a new server terminal (needs the optional websocket-client package)."""
         import websocket
@@ -116,6 +149,106 @@ class HubClient:
             time.sleep(2)
         finally:
             ws.close()
+
+
+class _SpawnForm(HTMLParser):
+    """Collects the choosable fields of a spawn page; see :func:`spawn_fields`."""
+
+    INPUT_TYPES = ("radio", "checkbox", "hidden")
+
+    def __init__(self):
+        super().__init__(convert_charrefs=True)
+        self.fields: List[dict] = []
+        self.labels: Dict[str, List[str]] = {}
+        self._select: Optional[str] = None
+        self._in_select = False
+        self._open: Optional[dict] = None          # the field whose own text is being read
+        self._label: Optional[str] = None          # the ``for`` of the <label> being read
+        self._label_depth = 0                      # <label>s open inside it
+
+    def _add(self, tag: str, at: Dict[str, str]) -> None:
+        f = {"tag": tag, **{k: at[k] for k in ("type", "name", "value", "id") if at.get(k) is not None}}
+        f.update({flag: True for flag in ("checked", "selected") if flag in at})
+        f["label"] = ""
+        if self._label is not None and at.get("id") == self._label:
+            f["_in_label"] = True                  # its <label for=...> wraps it: that text names it
+        self.fields.append(f)
+        self._open = f
+
+    def handle_starttag(self, tag, attrs):
+        at = {k: ("" if v is None else v) for k, v in attrs}
+        self._open = None
+        if tag == "select":
+            self._select, self._in_select = at.get("name"), True
+            self._add("select", at)
+        elif tag == "option":
+            if "name" not in at and self._select is not None:
+                at["name"] = self._select
+            self._add("option", at)
+        elif tag == "input" and at.get("type", "text").lower() in self.INPUT_TYPES:
+            if not (at["type"].lower() == "hidden" and at.get("name") == "_xsrf"):     # the form's CSRF token
+                self._add("input", dict(at, type=at["type"].lower()))
+        elif tag == "label":
+            if self._label is not None:
+                self._label_depth += 1
+            elif at.get("for"):
+                self._label = at["for"]
+                self.labels.setdefault(self._label, [])
+
+    def handle_startendtag(self, tag, attrs):      # <input ... />: its label may follow it
+        self.handle_starttag(tag, attrs)
+
+    def handle_endtag(self, tag):
+        if tag == "select":
+            self._select, self._in_select = None, False
+        elif tag == "label" and self._label is not None:
+            if self._label_depth:
+                self._label_depth -= 1
+            else:
+                self._label = None
+        if tag != "input":
+            self._open = None
+
+    def handle_data(self, data):
+        if self._open is not None:
+            self._open["label"] += data
+        if self._label is not None and not self._in_select:      # a wrapped <select>'s options are not its name
+            self.labels[self._label].append(data)
+
+
+def spawn_fields(page: str) -> List[dict]:
+    """The choosable fields of a JupyterHub spawn page, in page order: each <select>, <option> and radio, checkbox or
+    hidden <input> as ``{"tag", "type"?, "name"?, "value"?, "id"?, "checked"?, "selected"?, "label"}``. An option
+    takes its <select>'s name; a field's label is its own text, else the text of the ``<label for=...>`` naming its id
+    (whitespace collapsed, at most 200 characters; a label that wraps its field names it whole). The form's CSRF
+    token (hidden ``_xsrf``) is left out. The ``name``/``value`` pairs are what the form posts; they are the
+    spawner's user_options (the ``key=value`` arguments of a manual start) when its ``options_from_form`` passes
+    form fields through, as profile-list spawners do."""
+    form = _SpawnForm()
+    form.feed(page)
+    form.close()
+    for f in form.fields:
+        text = " ".join(f["label"].split())
+        wrapped = f.pop("_in_label", False)
+        if (wrapped or not text) and f.get("id") in form.labels:
+            text = " ".join("".join(form.labels[f["id"]]).split())
+        f["label"] = text[:200]
+    return form.fields
+
+
+def parse_options(items: Sequence[str]) -> Dict[str, str]:
+    """``key=value`` words as a spawner user_options dict; a word without ``=`` or with an empty key is a ValueError,
+    and so is a key given twice."""
+    out: Dict[str, str] = {}
+    for item in items:
+        key, sep, value = item.partition("=")
+        key = key.strip()
+        if not sep or not key:
+            raise ValueError(f"eaf: start option {item!r} is not key=value")
+        if key in out:
+            raise ValueError(f"eaf: start option {key!r} given twice")
+        out[key] = value
+    return out
 
 
 def slice_of(options: Optional[dict]) -> str:
@@ -219,6 +352,41 @@ class EAFEndpoint:
             self.sleep(self.poll_s)
         raise EndpointError(f"eaf: no capacity: no slice of {tried or list(self.slices)} started within "
                             f"{self.start_timeout_s:.0f} s")
+
+    def profiles(self) -> List[dict]:
+        """The spawn form's fields (:func:`spawn_fields`) read from the hub: the choices for :meth:`start_server`.
+        Refused while a server exists (the hub then redirects the page to it)."""
+        s = self.hub.server()
+        if s and (s.get("ready") or s.get("pending")):
+            raise EndpointError("eaf: the spawn page is shown only while no server runs: `stop` it first, or read a "
+                                "saved spawn page (profiles --html FILE)")
+        return spawn_fields(self.hub.spawn_page())
+
+    def start_server(self, options: Dict[str, str], timeout_s: Optional[float] = None) -> dict:
+        """Start the server by hand with these spawner user_options (chosen from :meth:`profiles`) and wait until it
+        is ready (``timeout_s``, default ``start_timeout_s``); returns the server. A server that is already ready is
+        returned as it is, whatever its options; one that is starting or stopping is an EndpointError, and so is
+        a server not ready in time (the spawn is left running: check ``server``, or ``stop`` it) and a spawn that
+        failed (the server is gone, or neither ready nor pending)."""
+        s = self.hub.server()
+        if s and s.get("ready"):
+            return s
+        if s and s.get("pending"):
+            raise EndpointError("eaf: a server is starting or stopping; retry shortly")
+        self.hub.start(dict(options))
+        timeout = self.start_timeout_s if timeout_s is None else timeout_s
+        t0 = self.clock()
+        while True:
+            s = self.hub.server()
+            if s and s.get("ready"):
+                return s
+            if not (s and s.get("pending")):
+                raise EndpointError(f"eaf: the spawn failed (server {'gone' if not s else 'not pending'} after the "
+                                    f"start request); see the hub's spawn page for its message")
+            if self.clock() - t0 >= timeout:
+                raise EndpointError(f"eaf: the server is not ready after {timeout:.0f} s (it may still be starting: "
+                                    f"check `server`, or `stop` it)")
+            self.sleep(self.poll_s)
 
     def _records(self) -> List[JobRecord]:
         return [JobRecord(**json.loads(p.read_text())) for p in sorted(self.state.root.glob("*.json"))]
@@ -509,6 +677,10 @@ def main(argv=None, endpoint_cls=EAFEndpoint, default_state_dir: Optional[str] =
 
       server | jobs | stop-idle [--wait]    the server, the recorded jobs, stop the server when no job runs
       whoami                                the hub user of the token
+      profiles [--html FILE]                the spawn form's choices, one JSON object per line (from a saved spawn
+                                            page with --html: no token or hub call needed)
+      start [KEY=VALUE ...]                 start the server with these spawner options and wait until it is ready
+            [--start-timeout S]             (default 900 s); a ready server is left as it is
       submit HANDLE SCRIPT [--minutes M]    run a bash script file as a job (starts a server if needed; queued
                                             behind a running job); it writes its results under $HEPEP_OUT
       status HANDLE | cancel HANDLE         one job's state, or cancel it
@@ -518,11 +690,10 @@ def main(argv=None, endpoint_cls=EAFEndpoint, default_state_dir: Optional[str] =
 
     An experiment package reuses this with its own endpoint class and default state dir."""
     import argparse
-    from dataclasses import asdict
     ap = argparse.ArgumentParser(description=main.__doc__, formatter_class=argparse.RawDescriptionHelpFormatter)
-    ap.add_argument("cmd", choices=("server", "jobs", "stop-idle", "whoami", "submit", "status", "wait", "fetch",
-                                    "cancel", "stop"))
-    ap.add_argument("args", nargs="*", help="HANDLE [SCRIPT | DEST]")
+    ap.add_argument("cmd", choices=("server", "jobs", "stop-idle", "whoami", "profiles", "start", "submit", "status",
+                                    "wait", "fetch", "cancel", "stop"))
+    ap.add_argument("args", nargs="*", help="HANDLE [SCRIPT | DEST], or start's KEY=VALUE options")
     ap.add_argument("--state-dir", default=default_state_dir or str(site.state_dir("eaf")))
     ap.add_argument("--workdir", default=None, help="job directories (default: the endpoint's)")
     ap.add_argument("--shared-prefix", default=None, help="shared storage prefix (default: the endpoint's)")
@@ -530,20 +701,53 @@ def main(argv=None, endpoint_cls=EAFEndpoint, default_state_dir: Optional[str] =
     ap.add_argument("--minutes", type=int, default=60, help="submit: wall-time limit of the job")
     ap.add_argument("--timeout", type=float, default=7200.0, help="wait: give up after this many seconds")
     ap.add_argument("--poll", type=float, default=15.0, help="wait: seconds between status calls")
-    a = ap.parse_args(argv)
-    need = {"submit": 2, "fetch": 2, "status": 1, "wait": 1, "cancel": 1}.get(a.cmd, 0)
-    if len(a.args) != need:
-        ap.error(f"{a.cmd} takes {need} argument(s)")
+    ap.add_argument("--html", default=None, help="profiles: parse this saved spawn page instead of asking the hub")
+    ap.add_argument("--start-timeout", type=float, default=900.0, help="start: give up after this many seconds")
+    a = ap.parse_intermixed_args(argv)
+    if a.html is not None and a.cmd != "profiles":
+        ap.error("--html is for profiles")
+    if a.cmd == "start":
+        try:
+            options = parse_options(a.args)
+        except ValueError as e:
+            ap.error(str(e))
+    else:
+        need = {"submit": 2, "fetch": 2, "status": 1, "wait": 1, "cancel": 1}.get(a.cmd, 0)
+        if len(a.args) != need:
+            ap.error(f"{a.cmd} takes {need} argument(s)")
+    if a.cmd == "profiles" and a.html is not None:
+        for f in spawn_fields(Path(a.html).read_text(errors="replace")):
+            print(json.dumps(f))
+        return 0
+    try:
+        return _run_cli(a, endpoint_cls, options if a.cmd == "start" else None)
+    except (EndpointError, site.SiteConfigError) as e:
+        print(e, file=sys.stderr)
+        return 1
+
+
+def _run_cli(a, endpoint_cls, options) -> int:
+    from dataclasses import asdict
     kw = {k: v for k, v in (("workdir", a.workdir), ("shared_prefix", a.shared_prefix)) if v}
     ep = endpoint_cls(state_dir=a.state_dir, **kw)
     if a.cmd == "server":
         s = ep.hub.server()
-        print(json.dumps(s and {k: s.get(k) for k in ("ready", "pending", "started", "user_options")}, indent=1))
+        print(json.dumps(s and {k: s.get(k) for k in ("ready", "pending", "url", "started", "last_activity",
+                                                      "user_options")}, indent=1))
     elif a.cmd == "jobs":
         for rec in ep._records():
             print(rec.handle, ep.status(rec.handle).__dict__)
     elif a.cmd == "whoami":
         print(ep.hub.user_name())
+    elif a.cmd == "profiles":
+        for f in ep.profiles():
+            print(json.dumps(f))
+    elif a.cmd == "start":
+        before = ep.hub.server()
+        s = ep.start_server(options, timeout_s=a.start_timeout)
+        if before and before.get("ready"):
+            print("already running; options unchanged (stop it first to change them)", file=sys.stderr)
+        print(json.dumps({k: s.get(k) for k in ("ready", "url", "started", "user_options")}, indent=1))
     elif a.cmd == "submit":
         rec = ep.submit(a.args[0], Path(a.args[1]).read_text(), Resources(minutes=a.minutes))
         print(json.dumps(asdict(rec), indent=1, default=str))

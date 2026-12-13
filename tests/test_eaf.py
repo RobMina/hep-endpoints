@@ -8,7 +8,8 @@ import time
 import pytest
 
 from hependpoints import EndpointError, JobRecord, Resources, site
-from hependpoints.eaf import EAFEndpoint, main, slice_of
+from hependpoints import eaf as E
+from hependpoints.eaf import EAFEndpoint, main, parse_options, slice_of, spawn_fields
 from hependpoints.environment import JobEnvironment
 
 
@@ -39,6 +40,9 @@ class FakeHub:
         if path.endswith("/activity"):
             self.pings += 1
         return 200, None
+
+    def spawn_page(self):
+        return SPAWN_PAGE
 
     def send(self, line):
         self.sent.append(line)
@@ -369,5 +373,216 @@ def test_cli_whoami_stop_and_arity(tmp_path, capsys):
     assert main(["whoami", *common], endpoint_cls=factory) == 0 and capsys.readouterr().out.strip() == "u"
     assert main(["stop", *common], endpoint_cls=factory) == 0 and hub.srv is None
     for bad in (["status"], ["submit", "only-handle"], ["whoami", "extra"]):
+        with pytest.raises(SystemExit):
+            main([*bad, *common], endpoint_cls=factory)
+
+
+# -- spawn profiles and a manual start ------------------------------------------------------------------------------
+SPAWN_PAGE = """<form>
+<label for="profile-item-small" class="js-profile-label">
+  <input type="radio" name="profile" id="profile-item-small" value="small" checked />
+  <div><h3>Small &amp; cheap</h3>
+  <p>one   GPU slice</p></div>
+</label>
+<input type="radio" name="profile" id="profile-item-big" value="big">
+<label for="profile-item-big">Big</label>
+<select name="image"><option value="img-a" selected>Image A</option><option value="img-b">Image B</option></select>
+<input type="checkbox" name="debug" value="on"> Debug mode
+<input type="hidden" name="_xsrf" value="x1">
+<input type="text" name="free" value="not a choice">
+</form>"""
+
+FIELDS = [
+    {"tag": "input", "type": "radio", "name": "profile", "value": "small", "id": "profile-item-small", "checked": True,
+     "label": "Small & cheap one GPU slice"},
+    {"tag": "input", "type": "radio", "name": "profile", "value": "big", "id": "profile-item-big", "label": "Big"},
+    {"tag": "select", "name": "image", "label": ""},
+    {"tag": "option", "name": "image", "value": "img-a", "selected": True, "label": "Image A"},
+    {"tag": "option", "name": "image", "value": "img-b", "label": "Image B"},
+    {"tag": "input", "type": "checkbox", "name": "debug", "value": "on", "label": "Debug mode"},
+]                                                   # the hidden _xsrf token and the text input are left out
+
+
+def test_spawn_fields_of_a_page():
+    assert spawn_fields(SPAWN_PAGE) == FIELDS
+    assert spawn_fields("") == [] and spawn_fields("<p>no form</p>") == []
+    long = spawn_fields(f'<select name="s"><option value="v">{"x" * 500}</option></select>')
+    assert len(long[1]["label"]) == 200
+
+
+def test_spawn_fields_edge_cases():
+    page = """<select name="s"><option value="a">A<option value="b" SELECTED>B</select>
+<input name="t" value="untyped"> <INPUT TYPE="RADIO" NAME="r" VALUE="R1" ID="r1"><label for="r1">Upper</label>
+<label for="w"><input type="radio" id="w" name="p" value="w"> Small <b>GPU</b></label>
+<label for="sel">Image: <select id="sel" name="img"><option value="i1">One</option></select></label>
+<label for="n"><input type="checkbox" id="n" name="n" value="1"> Outer <label>inner</label> tail</label>
+<input type="hidden" name="keep" value="k">"""
+    got = spawn_fields(page)
+    assert [(f["tag"], f.get("name"), f.get("value"), f["label"]) for f in got] == [
+        ("select", "s", None, ""),
+        ("option", "s", "a", "A"),                  # no </option>: its text ends at the next tag
+        ("option", "s", "b", "B"),
+        ("input", "r", "R1", "Upper"),              # TYPE="RADIO"; the untyped (text) input is left out
+        ("input", "p", "w", "Small GPU"),           # the wrapping label names it whole
+        ("select", "img", None, "Image:"),          # not its options' texts
+        ("option", "img", "i1", "One"),
+        ("input", "n", "1", "Outer inner tail"),    # a nested label does not end the outer one
+        ("input", "keep", "k", ""),
+    ]
+    assert got[2]["selected"] is True and got[3]["type"] == "radio" and got[3]["id"] == "r1"
+
+
+def test_parse_options():
+    assert parse_options(["profile=small", "image=a=b", "empty="]) == {"profile": "small", "image": "a=b", "empty": ""}
+    assert parse_options([]) == {}
+    for bad in (["noequals"], ["=v"], ["k=1", "k=2"]):
+        with pytest.raises(ValueError):
+            parse_options(bad)
+
+
+def test_profiles_from_the_hub(tmp_path):
+    hub = FakeHub(run=False)
+    ep, _ = make(tmp_path, hub)
+    assert ep.profiles() == FIELDS
+    hub.start({"imagegpu": "x-20gb"})
+    with pytest.raises(EndpointError, match="only while no server runs"):
+        ep.profiles()
+
+
+class SlowHub(FakeHub):
+    """A started server becomes ready after `polls` server() calls."""
+
+    def __init__(self, polls):
+        super().__init__(run=False)
+        self.polls, self.seen = polls, 0
+
+    def start(self, options):
+        self.starts.append(dict(options))
+        self.srv = {"ready": False, "pending": "spawn", "url": "/user/u/", "user_options": options}
+
+    def server(self):
+        if self.srv and not self.srv["ready"]:
+            self.seen += 1
+            if self.seen > self.polls:
+                self.srv = dict(self.srv, ready=True, pending=None)
+        return self.srv
+
+
+def test_start_server_with_chosen_options(tmp_path):
+    hub = SlowHub(polls=3)
+    ep, clock = make(tmp_path, hub)
+    s = ep.start_server({"profile": "big", "image": "img-b"})
+    assert s["ready"] and s["user_options"] == {"profile": "big", "image": "img-b"}
+    assert hub.starts == [{"profile": "big", "image": "img-b"}] and clock.t > 1000.0
+    assert ep.start_server({"profile": "small"})["user_options"] == {"profile": "big", "image": "img-b"}
+    assert len(hub.starts) == 1                                          # a ready server is left as it is
+
+
+def test_start_server_reports_a_failed_spawn(tmp_path):
+    class FailingHub(SlowHub):
+        def server(self):
+            if self.srv and not self.srv["ready"]:
+                self.seen += 1
+                if self.seen > self.polls:
+                    self.srv = None                 # the spawn failed: the hub dropped the server
+            return self.srv
+    hub = FailingHub(polls=2)
+    ep, clock = make(tmp_path, hub)
+    with pytest.raises(EndpointError, match="spawn failed"):
+        ep.start_server({"profile": "small"}, timeout_s=900)
+    assert clock.t < 1100.0                         # at once, not after the timeout
+
+
+def test_start_server_not_ready_in_time_or_busy(tmp_path):
+    hub = SlowHub(polls=10 ** 6)
+    ep, clock = make(tmp_path, hub)
+    with pytest.raises(EndpointError, match="not ready after 30 s"):
+        ep.start_server({"profile": "small"}, timeout_s=30)
+    assert clock.t >= 1030.0 and hub.stops == 0                         # the spawn is left running
+    with pytest.raises(EndpointError, match="starting or stopping"):
+        ep.start_server({"profile": "small"})
+    assert len(hub.starts) == 1
+
+
+class _Resp:
+    def __init__(self, body):
+        self.body, self.status = body, 200
+
+    def read(self):
+        return self.body
+
+    def __enter__(self):
+        return self
+
+    def __exit__(self, *a):
+        return False
+
+
+def _token(tmp_path):
+    tok = tmp_path / "token"
+    tok.write_text("t0\n")
+    tok.chmod(0o600)
+    return str(tok)
+
+
+def test_hub_spawn_page_is_read_as_text(tmp_path, monkeypatch):
+    seen = []
+
+    def fake_open(req, timeout):
+        seen.append((req.get_method(), req.full_url, req.get_header("Authorization")))
+        if req.full_url.endswith("/hub/api/user"):
+            return _Resp(b'{"name": "u"}')
+        return _Resp(SPAWN_PAGE.encode())
+    monkeypatch.setattr(E, "_open", fake_open)
+    hub = E.HubClient("https://hub.example.org/", _token(tmp_path))
+    assert hub.spawn_page() == SPAWN_PAGE
+    assert seen == [("GET", "https://hub.example.org/hub/api/user", "token t0"),
+                    ("GET", "https://hub.example.org/hub/spawn/u", "token t0")]
+
+
+def test_a_redirect_is_not_followed(tmp_path, monkeypatch):
+    import email.message
+    import urllib.error
+    msg = email.message.Message()
+    msg["Location"] = "https://idp.example.org/login?next=x"
+
+    def fake_open(req, timeout):
+        raise urllib.error.HTTPError(req.full_url, 302, "Found", msg, None)
+    monkeypatch.setattr(E, "_open", fake_open)
+    hub = E.HubClient("https://hub.example.org", _token(tmp_path))
+    with pytest.raises(EndpointError, match=r"302 redirect to /login \(not followed\)"):
+        hub.call("GET", "/hub/spawn/u", raw=True)
+    handler = E._NoRedirect()
+    req = E.urllib.request.Request("https://hub.example.org/x", headers={"Authorization": "token t0"})
+    assert handler.redirect_request(req, None, 302, "Found", msg, "https://idp.example.org/") is None
+
+
+def test_cli_profiles_and_start(tmp_path, capsys):
+    import json
+    page = tmp_path / "spawn.html"
+    page.write_text(SPAWN_PAGE)
+
+    def no_endpoint(**kw):
+        raise AssertionError("profiles --html needs no endpoint, token or hub")
+    assert main(["profiles", "--html", str(page)], endpoint_cls=no_endpoint) == 0
+    assert [json.loads(line) for line in capsys.readouterr().out.splitlines()] == FIELDS
+
+    hub = FakeHub(run=False)
+
+    def factory(**kw):
+        return EAFEndpoint(hub_client=hub, **kw)
+    common = ["--state-dir", str(tmp_path / "s"), "--workdir", str(tmp_path / "w"), "--shared-prefix", str(tmp_path)]
+    assert main(["profiles", *common], endpoint_cls=factory) == 0
+    assert len(capsys.readouterr().out.splitlines()) == len(FIELDS)
+    assert main(["start", "imagegpu=x-20gb", "profile=p", "--start-timeout", "5", *common], endpoint_cls=factory) == 0
+    out = capsys.readouterr()
+    assert json.loads(out.out)["user_options"] == {"imagegpu": "x-20gb", "profile": "p"} and not out.err
+    assert main(["start", "profile=q", "--start-timeout", "5", "x=1", *common], endpoint_cls=factory) == 0   # intermixed
+    assert "already running" in capsys.readouterr().err and hub.starts == ["2g.20gb"]
+    assert main(["profiles", *common], endpoint_cls=factory) == 1                 # an error is a message, exit 1
+    assert "only while no server runs" in capsys.readouterr().err
+    assert main(["server", *common], endpoint_cls=factory) == 0
+    assert json.loads(capsys.readouterr().out)["url"] == "/user/u/"
+    for bad in (["start", "noequals"], ["server", "--html", str(page)], ["profiles", "extra"]):
         with pytest.raises(SystemExit):
             main([*bad, *common], endpoint_cls=factory)
