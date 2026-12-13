@@ -11,7 +11,7 @@ under flock; holders of jobs that left the queue are pruned; the last holder del
 
 Job side, shell fragments rendered from parameters (each ends with a newline; ``out_var`` is the endpoint's
 JobEnvironment.out_var):
-  cleanup_trap       the EXIT trap: delete the staging directory, append the receipt
+  cleanup_trap       the EXIT trap: delete the staging directory, append the receipt (failure recorded)
   node_cache_shell   the hold/release functions of a node-shared cache directory (Slurm: squeue prunes holders)
   cache_state_shell  ``have`` or ``need`` of a ready marker, into a variable
   inbox_shell        announce node, directory and extra words in ``<job dir>/inbox``
@@ -24,7 +24,7 @@ Controller side:
   read_inbox, stream_file, stream_entries, parallel, stage_dir   the transfer steps
   NodeLocks, node_cache_key    one writer per node cache (in-process lock and cross-process submission_lock)
   StreamedTask       mixin: progress marks and the stream driver (background threads or step-wise from status)
-  require_receipt    refuse a result without the deletion receipt
+  require_receipt    refuse a result without the deletion receipt, or whose receipt records a failure
 
 Defaults come from arguments or ``HEPEP_*`` variables (``HEPEP_SOURCE_HOST``, ``HEPEP_SOURCE_ROOT``,
 ``HEPEP_STREAM_MBPS``); nothing here names a site, host or path. See docs/staging.md.
@@ -47,6 +47,7 @@ from .submission import submission_lock
 
 DEFAULT_OUT_VAR = artifacts.DEFAULT_OUT_VAR
 RECEIPT = "cleanup.txt"
+CLEANUP_FAILED = "cleanup failed"     # the receipt word of a deletion that did not happen (require_receipt refuses it)
 INBOX = "inbox"
 
 
@@ -59,14 +60,16 @@ class StagingError(EndpointError, ValueError):
 def cleanup_trap(dir_var: str = "L", out_var: str = DEFAULT_OUT_VAR, receipt: str = RECEIPT, first: str = "",
                  strict: bool = False) -> str:
     """The EXIT trap deleting ``$<dir_var>`` and appending the receipt line to ``$<out_var>/<receipt>``. `first`: shell
-    text run before the deletion (e.g. ``"cache_release; "``). strict: the receipt only when the directory is really
-    gone, else the job exits 7; otherwise the job keeps its own exit code."""
+    text run before the deletion (e.g. ``"cache_release; "``). The line says ``deleted $<dir_var>`` only when the
+    directory is really gone; otherwise (deletion failed, or the variable is empty) it says ``cleanup failed``, which
+    require_receipt refuses. strict: the job then also exits 7; otherwise it keeps its own exit code."""
     d, r = f'"${dir_var}"', f'"${out_var}/{receipt}"'
-    line = f'echo "$(date -Is) $(hostname) deleted ${dir_var}" >> {r}'
+    stamp = 'echo "$(date -Is) $(hostname)'
+    gone = f'[ -n {d} ] && rm -rf -- {d} && [ ! -e {d} ]'
+    ok, bad = f'{stamp} deleted ${dir_var}" >> {r}', f'{stamp} {CLEANUP_FAILED}: ${dir_var}" >> {r}'
     if strict:
-        return (f"trap 'rc=$?; {first}if rm -rf -- {d} && [ ! -e {d} ]; then {line}; else rc=7; fi; "
-                f"exit \"$rc\"' EXIT\n")
-    return f"trap '{first}rm -rf {d}; {line}' EXIT\n"
+        return f"trap 'rc=$?; {first}if {gone}; then {ok}; else {bad}; rc=7; fi; exit \"$rc\"' EXIT\n"
+    return f"trap '{first}if {gone}; then {ok}; else {bad}; fi' EXIT\n"
 
 
 def node_cache_shell(cache: str, lock: str, hold: str = "cache_hold", release: str = "cache_release",
@@ -77,16 +80,30 @@ def node_cache_shell(cache: str, lock: str, hold: str = "cache_hold", release: s
     Sets S (the cache, shell word `cache`, e.g. ``/dev/shm/<prefix>_${USER}_<key>``), LOCK (the flock file, `lock`)
     and J (the Slurm job id). `hold` creates ``$S/holders`` (and ``$S/<subdir>``), drops holder files of jobs no longer
     in squeue (a killed job cannot keep the copy alive) and adds this job's; `release` removes it and, as the last
-    holder, deletes ``$S`` and appends ``deleted <label> $S`` to the receipt."""
+    holder, deletes ``$S`` and appends ``deleted <label> $S`` to the receipt (``cleanup failed`` if it is still there).
+
+    `hold` exits the job with 3 unless ``$S`` and ``$LOCK`` are this user's own, not symbolic links, and ``$S`` is a
+    directory (it is made mode 700): another user who made the name first in a shared directory gets nothing, and
+    `release` does nothing unless `hold` succeeded (variable ``<hold>_ok``). Holders
+    are pruned only from one squeue listing of this user's jobs that succeeded and lists this job, so a failing squeue
+    (or a run outside Slurm, J=0) prunes nothing rather than every holder."""
     dirs = "".join(f' "$S/{d}"' for d in subdirs)
-    return (f'S={cache}; LOCK={lock}; J=${{SLURM_JOB_ID:-0}}\n'
-            f'{hold}() {{ ( flock 9; mkdir -p "$S/holders"{dirs}; chmod 700 "$S"\n'
-            '  for h in "$S"/holders/*; do [ -e "$h" ] || continue; squeue -h -j "${h##*/}" -o %i 2>/dev/null '
-            '| grep -q . || rm -f "$h"; done\n'
-            '  touch "$S/holders/$J" ) 9>"$LOCK"; }\n'
-            f'{release}() {{ ( flock 9; rm -f "$S/holders/$J"; [ -z "$(ls -A "$S/holders" 2>/dev/null)" ] && '
-            f'{{ rm -rf "$S"; echo "$(date -Is) $(hostname) deleted {label} $S" >> "${out_var}/{receipt}"; }} ) '
-            '9>"$LOCK"; }\n')
+    held, own = f"{hold}_ok", '[ ! -L "$LOCK" ] && { [ ! -e "$LOCK" ] || [ -O "$LOCK" ]; }'
+    refuse = f'{{ echo "{label}: cannot hold $S (not a private directory of this user, or no lock)"; exit 3; }}'
+    return (f'S={cache}; LOCK={lock}; J=${{SLURM_JOB_ID:-0}}; {held}=\n'
+            f'{hold}() {{ {own} || {refuse}\n'
+            f'  ( flock 9; [ -O "$LOCK" ] && [ ! -L "$LOCK" ] && [ ! -L "$S" ] || exit 3\n'
+            '  mkdir -p -m 700 "$S" && [ -d "$S" ] && [ ! -L "$S" ] && [ -O "$S" ] && chmod 700 "$S" '
+            f'&& mkdir -p "$S/holders"{dirs} || exit 3\n'
+            '  q=$(squeue -h -u "$(id -un)" -o %A 2>/dev/null) && printf \'%s\\n\' $q | grep -qx -- "$J" && '
+            'for h in "$S"/holders/*; do [ -e "$h" ] || continue; '
+            'printf \'%s\\n\' $q | grep -qx -- "${h##*/}" || rm -f -- "$h"; done\n'
+            f'  touch "$S/holders/$J" ) 9>>"$LOCK" || {refuse}; {held}=1; }}\n'
+            f'{release}() {{ [ -n "${held}" ] || return 0; ( flock 9; rm -f "$S/holders/$J"; '
+            '[ -z "$(ls -A "$S/holders" 2>/dev/null)" ] && '
+            f'{{ if rm -rf -- "$S" && [ ! -e "$S" ]; then echo "$(date -Is) $(hostname) deleted {label} $S"; '
+            f'else echo "$(date -Is) $(hostname) {CLEANUP_FAILED}: {label} $S"; fi >> "${out_var}/{receipt}"; }} ) '
+            '9>>"$LOCK"; }\n')
 
 
 def cache_state_shell(var: str, ready: str) -> str:
@@ -359,6 +376,14 @@ class StreamedTask:
 
 def require_receipt(out, handle: str, label: str = "staging", what: str = "internal inputs",
                     receipt: str = RECEIPT) -> None:
-    """ValueError unless the fetched output directory `out` holds the deletion receipt."""
-    if not (Path(out) / receipt).exists():
+    """ValueError unless the fetched output directory `out` holds the deletion receipt: at least one ``deleted`` line
+    and no ``cleanup failed`` line (cleanup_trap and node_cache_shell write those)."""
+    path = Path(out) / receipt
+    if not path.exists():
         raise ValueError(f"{label}: {handle!r} staged {what} but wrote no cleanup record")
+    lines = path.read_text(errors="replace").splitlines()
+    failed = [ln for ln in lines if CLEANUP_FAILED in ln]
+    if failed:
+        raise ValueError(f"{label}: {handle!r} staged {what} but did not delete them: {failed[0].strip()}")
+    if not any("deleted" in ln.split() for ln in lines):
+        raise ValueError(f"{label}: {handle!r} staged {what} but its cleanup record has no deletion line")

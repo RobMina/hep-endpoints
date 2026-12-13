@@ -18,13 +18,19 @@ artifact bindings ([artifact-bindings.md](artifact-bindings.md)), which pin the 
    disk), compares the md5 the node computed with the pinned one, rehashes the whole directory against the pinned
    entries (`artifacts.verify_cache`) and touches `ready`. Any failure marks the handle `streamerr` and cancels the
    job.
-3. **Job side, at exit.** The trap deletes the directory and writes the receipt, whatever the exit code.
-4. **Results.** `require_receipt(out, handle)` refuses a fetched output directory without `cleanup.txt`.
+3. **Job side, at exit.** The trap deletes the directory and writes the receipt, whatever the exit code: `deleted
+   <dir>` when the directory is really gone, else `cleanup failed: <dir>`.
+4. **Results.** `require_receipt(out, handle)` refuses a fetched output directory without `cleanup.txt`, without a
+   `deleted` line in it, or with a `cleanup failed` line.
 
 A **node-shared cache** lets the jobs of one user on one node share a large input set: `node_cache_shell` defines
 `hold`/`release` functions over a cache directory `$S` with one holder file per job under `flock`; `hold` first drops
 the holder files of jobs that have left the queue (`squeue`), so a killed job cannot keep the copy alive, and the last
-`release` deletes the cache and writes `deleted <label> $S` to the receipt. The cache key in its path should identify
+`release` deletes the cache and writes `deleted <label> $S` to the receipt. `hold` exits the job with 3 unless `$S`
+and the lock file belong to this user and are not symbolic links (`$S` is made mode 700), so another user who creates
+the name first in a shared directory such as `/dev/shm` never receives the inputs; `release` does nothing unless
+`hold` succeeded. Holders are pruned only from one `squeue -u <user>` listing that succeeded and lists this job, so a
+failing `squeue` (or a run outside Slurm) prunes nothing. The cache key in its path should identify
 the pinned input set (for example `artifacts.input_digest`), so a job only ever finds the bytes it was bound to. A
 job finding the cache ready (its inbox says `have`) streams nothing; the controller still rehashes the cache before
 it lets the job go on, and never overwrites a ready directory whose bytes differ (`StagingError`).
@@ -37,7 +43,7 @@ placeholders such as `@waits@` left for later substitution.
 
 | Function | Renders |
 |---|---|
-| `cleanup_trap(dir_var="L", out_var, receipt="cleanup.txt", first="", strict=False)` | the EXIT trap; `first` runs before the deletion (e.g. the cache release); `strict` writes the receipt only if the directory is really gone, else exits 7 |
+| `cleanup_trap(dir_var="L", out_var, receipt="cleanup.txt", first="", strict=False)` | the EXIT trap; `first` runs before the deletion (e.g. the cache release); the receipt line is `deleted $<dir_var>` only if the directory is really gone, else `cleanup failed: $<dir_var>`; `strict` also exits 7 then |
 | `node_cache_shell(cache, lock, hold, release, label, subdirs, out_var)` | `S=<cache>; LOCK=<lock>; J=$SLURM_JOB_ID` and the hold/release functions |
 | `cache_state_shell(var, ready)` | `<var>=have` or `need` |
 | `inbox_shell(words, out_var, comment="")` | `echo "$(hostname) <words>" > "$(dirname "$<OUT>")/inbox"` |
@@ -77,7 +83,7 @@ body = ('L=$(mktemp -d /dev/shm/myexp_j${SLURM_JOB_ID:-0}_XXXXXXXX) || exit 3\n'
   `_stream(handle, *args)`, which runs `stream_step(*args)` once (`background=False`) or keeps one daemon thread per
   handle polling every `poll_s` until the handle is settled or its job has left the queue. With background threads
   the controller process must stay up, and reach both the source and the endpoint, for the job's lifetime.
-- `require_receipt(out, handle, label, what)`.
+- `require_receipt(out, handle, label, what)`: the receipt exists, has a `deleted` line and no `cleanup failed` line.
 
 ## Limits
 

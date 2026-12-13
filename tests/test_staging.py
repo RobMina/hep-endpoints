@@ -256,8 +256,14 @@ def test_streamed_task_step_wise_and_in_background(tmp_path):
 def test_require_receipt(tmp_path):
     with pytest.raises(ValueError, match="mytask: 'h' staged internal inputs but wrote no cleanup record"):
         S.require_receipt(tmp_path, "h", label="mytask")
+    (tmp_path / "cleanup.txt").write_text("")
+    with pytest.raises(ValueError, match="has no deletion line"):
+        S.require_receipt(tmp_path, "h")
     (tmp_path / "cleanup.txt").write_text("deleted\n")
     S.require_receipt(tmp_path, "h")
+    (tmp_path / "cleanup.txt").write_text("t n1 deleted /dev/shm/a\nt n1 cleanup failed: node inputs /dev/shm/c\n")
+    with pytest.raises(ValueError, match="did not delete them: t n1 cleanup failed: node inputs /dev/shm/c"):
+        S.require_receipt(tmp_path, "h")
 
 
 def job(tmp_path, wait_budget=30, sleep_s=1):
@@ -273,7 +279,8 @@ def job(tmp_path, wait_budget=30, sleep_s=1):
             + 'echo used > "$HEPEP_OUT/result.txt"\n')
 
 
-def run_job(tmp_path, body, ready=True):
+def run_job(tmp_path, body, ready=True, squeue=None, job_id=None):
+    """Run a job body with bash. squeue: shell text of a fake squeue put first on PATH; job_id: SLURM_JOB_ID."""
     out, jobtmp = tmp_path / "job" / "out", tmp_path / "jobtmp"
     out.mkdir(parents=True, exist_ok=True)
     (tmp_path / "shm").mkdir(exist_ok=True)
@@ -285,6 +292,14 @@ def run_job(tmp_path, body, ready=True):
         (tmp_path / "shm" / f"cache_{user}_key" / "in" / "ready").write_text("")
     env = {**os.environ, "HEPEP_OUT": str(out), "JOBTMP": str(jobtmp)}
     env.pop("SLURM_JOB_ID", None)
+    if job_id is not None:
+        env["SLURM_JOB_ID"] = str(job_id)
+    if squeue is not None:
+        bindir = tmp_path / "bin"
+        bindir.mkdir(exist_ok=True)
+        (bindir / "squeue").write_text("#!/bin/bash\n" + squeue)
+        (bindir / "squeue").chmod(0o755)
+        env["PATH"] = f"{bindir}:{env['PATH']}"
     return subprocess.run(["bash", "-c", body], env=env, capture_output=True, text=True, timeout=60), out
 
 
@@ -313,6 +328,77 @@ def test_job_without_inputs_stops_after_its_budget_and_still_deletes(tmp_path):
     assert (out.parent / "inbox").read_text().split()[3] == "need"
 
 
+HAS_FLOCK = subprocess.run(["bash", "-c", "command -v flock"], capture_output=True).returncode == 0
+
+
+def holders_after(tmp_path, squeue, job_id=7):
+    """Holders of the node cache after a job with holders 5 and 6 already there, under the fake squeue."""
+    user = os.environ.get("USER", "")
+    holders = tmp_path / "shm" / f"cache_{user}_key" / "holders"
+    holders.mkdir(parents=True)
+    for j in ("5", "6"):
+        (holders / j).write_text("")
+    body = job(tmp_path).replace("cache_hold\n", 'cache_hold; ls "$S/holders" > "$HEPEP_OUT/holders.txt"\n', 1)
+    r, out = run_job(tmp_path, body, squeue=squeue, job_id=job_id)
+    assert r.returncode == 0, r.stderr
+    return (out / "holders.txt").read_text().split(), (out / "cleanup.txt").read_text()
+
+
+@pytest.mark.skipif(not HAS_FLOCK, reason="needs flock(1)")
+def test_hold_prunes_only_holders_a_working_squeue_does_not_list(tmp_path):
+    held, receipt = holders_after(tmp_path, 'printf "5\\n7\\n"\n')
+    assert held == ["5", "7"]                                 # 6 left the queue; 5 is still running
+    assert "deleted node inputs" not in receipt               # 5 still holds the cache, so it is kept
+
+
+@pytest.mark.skipif(not HAS_FLOCK, reason="needs flock(1)")
+@pytest.mark.parametrize("squeue", ['echo "slurm_load_jobs error: Socket timed out" >&2; exit 1\n',
+                                    'printf "5\\n6\\n"\n'],
+                         ids=["squeue-fails", "squeue-omits-this-job"])
+def test_hold_prunes_nothing_when_squeue_cannot_be_trusted(tmp_path, squeue):
+    held, _ = holders_after(tmp_path, squeue)
+    assert held == ["5", "6", "7"]
+
+
+@pytest.mark.skipif(not HAS_FLOCK, reason="needs flock(1)")
+def test_hold_refuses_a_cache_that_is_a_link_and_release_keeps_out(tmp_path):
+    user = os.environ.get("USER", "")
+    elsewhere = tmp_path / "elsewhere"
+    (elsewhere / "holders").mkdir(parents=True)
+    (elsewhere / "keep.txt").write_text("x")
+    (tmp_path / "shm").mkdir()
+    (tmp_path / "shm" / f"cache_{user}_key").symlink_to(elsewhere)
+    r, out = run_job(tmp_path, job(tmp_path), ready=False)
+    assert r.returncode == 3 and "node inputs: cannot hold" in r.stdout
+    assert (elsewhere / "keep.txt").exists() and not (elsewhere / "in").exists()
+    assert not (out / "inbox").exists() and not (out.parent / "inbox").exists()
+    assert "node inputs" not in (out / "cleanup.txt").read_text()      # release did nothing: hold never succeeded
+
+
+@pytest.mark.skipif(not HAS_FLOCK, reason="needs flock(1)")
+def test_hold_refuses_a_lock_that_is_a_link(tmp_path):
+    user = os.environ.get("USER", "")
+    (tmp_path / "shm").mkdir()
+    (tmp_path / "target.lock").write_text("")
+    (tmp_path / "shm" / f"cache_{user}.lock").symlink_to(tmp_path / "target.lock")
+    r, _ = run_job(tmp_path, job(tmp_path), ready=False)
+    assert r.returncode == 3 and "node inputs: cannot hold" in r.stdout
+    assert not (tmp_path / "shm" / f"cache_{user}_key").exists()
+
+
+def test_trap_records_a_failed_deletion(tmp_path):
+    out = tmp_path / "out"
+    out.mkdir()
+    for strict, code in ((False, 4), (True, 7)):
+        (out / "cleanup.txt").unlink(missing_ok=True)
+        env = {**os.environ, "HEPEP_OUT": str(out), "L": ""}           # an empty variable deletes nothing
+        r = subprocess.run(["bash", "-c", S.cleanup_trap(strict=strict) + "exit 4\n"], env=env,
+                           capture_output=True, text=True)
+        assert r.returncode == code and "cleanup failed: " in (out / "cleanup.txt").read_text()
+        with pytest.raises(ValueError, match="did not delete them"):
+            S.require_receipt(out, "h")
+
+
 def test_strict_trap_keeps_exit_code_and_refuses_a_false_receipt(tmp_path):
     out = tmp_path / "out"
     out.mkdir()
@@ -324,9 +410,14 @@ def test_strict_trap_keeps_exit_code_and_refuses_a_false_receipt(tmp_path):
 
 def test_fragment_text():
     assert S.cleanup_trap("L", "X_OUT", first="rel; ") == (
-        "trap 'rel; rm -rf \"$L\"; echo \"$(date -Is) $(hostname) deleted $L\" >> \"$X_OUT/cleanup.txt\"' EXIT\n")
+        "trap 'rel; if [ -n \"$L\" ] && rm -rf -- \"$L\" && [ ! -e \"$L\" ]; "
+        "then echo \"$(date -Is) $(hostname) deleted $L\" >> \"$X_OUT/cleanup.txt\"; "
+        "else echo \"$(date -Is) $(hostname) cleanup failed: $L\" >> \"$X_OUT/cleanup.txt\"; fi' EXIT\n")
+    assert S.cleanup_trap("L", strict=True).endswith('rc=7; fi; exit "$rc"\' EXIT\n')
     assert S.inbox_shell(("$L",), "X_OUT") == 'echo "$(hostname) $L" > "$(dirname "$X_OUT")/inbox"\n'
     assert S.wait_record_shell("X_OUT") == 'echo "{\\"input_wait_s\\": $((SECONDS-tw))}" > "$X_OUT/wait.json"\n'
     assert S.wait_shell(("$L/ready",), "@w@").splitlines()[1] == (
         '[ -f "$L/ready" ] || { echo "no input arrived within @w@ s"; exit 3; }')
     assert 'mkdir -p "$S/holders" "$S/in"' in S.node_cache_shell("/dev/shm/c", "/dev/shm/c.lock", subdirs=("in",))
+    for text in (S.cleanup_trap(), S.cleanup_trap(strict=True), S.node_cache_shell("/dev/shm/c", "/dev/shm/c.lock")):
+        subprocess.run(["bash", "-n"], input=text, text=True, check=True)
