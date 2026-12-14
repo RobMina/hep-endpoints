@@ -313,6 +313,61 @@ def test_inline_spec_matches_the_reference(args, export, body):
     assert spec["executable"] == "/x"                                     # the template is not changed
 
 
+def test_expand_vars_in_values_only():
+    tmpl = {"directory": "${WORK}/logs", "arguments": ["${WORK}/a", "$WORK/b", 3], "${KEY}": "x",
+            "attributes": {"account": "${ACCT}", "custom": {"q": "pre-${ACCT}-post"}}, "n": None}
+    env = {"WORK": "/w d", "ACCT": 'p"q\\'}
+    out = I.expand_vars(tmpl, env)
+    assert out == {"directory": "/w d/logs", "arguments": ["/w d/a", "$WORK/b", 3], "${KEY}": "x",
+                   "attributes": {"account": 'p"q\\', "custom": {"q": 'pre-p"q\\-post'}}, "n": None}
+    assert tmpl["directory"] == "${WORK}/logs"                       # a copy; the template is unchanged
+    assert json.loads(json.dumps(out)) == out                         # quotes and backslashes stay values
+
+
+def test_expand_vars_names_every_unset_variable():
+    with pytest.raises(EndpointError, match="unset variables: ACCT, EMPTY, WORK"):
+        I.expand_vars({"a": "${WORK}/${EMPTY}", "b": ["${ACCT}", "${WORK}"]}, {"EMPTY": ""})
+
+
+@pytest.mark.parametrize("value", ["${X:-d}", "${1a}", "${X", "a ${ b"])
+def test_expand_vars_refuses_other_forms(value):
+    with pytest.raises(EndpointError, match="unsupported"):
+        I.expand_vars({"a": value}, {"X": "x"})
+    assert I.expand_vars({"a": value.replace("${", "$")}, {"X": "x"}) == {"a": value.replace("${", "$")}
+
+
+def test_expand_vars_matches_expanding_the_text(monkeypatch):
+    """For plain values the result equals expanding the template text with os.path.expandvars and then parsing it,
+    which is how facility drivers built these specs before (so switching to the library changes nothing)."""
+    text = json.dumps({"directory": "${WORK}/logs", "stdout_path": "${WORK}/logs/o.out",
+                       "attributes": {"account": "${ACCT}", "queue_name": "debug"}}, indent=1)
+    env = {"WORK": "/data/x", "ACCT": "proj1"}
+    for k, v in env.items():
+        monkeypatch.setenv(k, v)
+    assert I.expand_vars(json.loads(text), env) == json.loads(os.path.expandvars(text))
+
+
+def test_cli_inline_expands_the_template(tmp_path, capsys, monkeypatch):
+    tmpl, script, out = tmp_path / "t.json", tmp_path / "s.sh", tmp_path / "j.json"
+    tmpl.write_text(json.dumps({"directory": "${IRI_TEST_WORK}/logs", "attributes": {"account": "${IRI_TEST_ACCT}"}}))
+    script.write_text("#!/bin/bash\necho hi\n")
+    monkeypatch.setenv("IRI_TEST_WORK", "/w")
+    monkeypatch.delenv("IRI_TEST_ACCT", raising=False)
+    assert I.main(["inline", str(tmpl), str(script), "--out", str(out)]) == 1
+    assert "unset variables: IRI_TEST_ACCT" in capsys.readouterr().err and not out.exists()
+    assert I.main(["inline", str(tmpl), str(script), "--out", str(out), "--no-expand"]) == 0
+    assert json.loads(out.read_text())["attributes"]["account"] == "${IRI_TEST_ACCT}"
+    monkeypatch.setenv("IRI_TEST_ACCT", "p1")
+    assert I.main(["inline", str(tmpl), str(script), "--out", str(out), "--export", "IRI_TEST_WORK",
+                   "--args", "a b"]) == 0
+    spec = json.loads(out.read_text())
+    shipped = base64.b64decode(spec["arguments"][1].split("echo ")[1].split(" |")[0]).decode()
+    assert shipped == "#!/bin/bash\nexport IRI_TEST_WORK=/w\nset -- 'a b'\necho hi\n"
+    assert spec["directory"] == "/w/logs" and spec["attributes"]["account"] == "p1"
+    assert spec["arguments"][1].startswith("cd /w/logs && echo ") and spec["arguments"][1].endswith(
+        "| base64 -d > /w/logs/s.sh && exec bash /w/logs/s.sh")
+
+
 def test_inline_script_runs(tmp_path):
     spec = {"directory": str(tmp_path / "logs")}
     s = I.inline_spec(spec, "#!/bin/bash\necho \"$WORK:$1:$2\" > out.txt\n", "s.sh", ["a b", "c"],
