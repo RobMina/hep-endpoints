@@ -329,19 +329,22 @@ def test_expand_vars_names_every_unset_variable():
         I.expand_vars({"a": "${WORK}/${EMPTY}", "b": ["${ACCT}", "${WORK}"]}, {"EMPTY": ""})
 
 
-def test_expand_vars_matches_expanding_the_text():
+@pytest.mark.parametrize("value", ["${X:-d}", "${1a}", "${X", "a ${ b"])
+def test_expand_vars_refuses_other_forms(value):
+    with pytest.raises(EndpointError, match="unsupported"):
+        I.expand_vars({"a": value}, {"X": "x"})
+    assert I.expand_vars({"a": value.replace("${", "$")}, {"X": "x"}) == {"a": value.replace("${", "$")}
+
+
+def test_expand_vars_matches_expanding_the_text(monkeypatch):
     """For plain values the result equals expanding the template text with os.path.expandvars and then parsing it,
     which is how facility drivers built these specs before (so switching to the library changes nothing)."""
     text = json.dumps({"directory": "${WORK}/logs", "stdout_path": "${WORK}/logs/o.out",
                        "attributes": {"account": "${ACCT}", "queue_name": "debug"}}, indent=1)
     env = {"WORK": "/data/x", "ACCT": "proj1"}
-    old = dict(os.environ)
-    os.environ.update(env)
-    try:
-        assert I.expand_vars(json.loads(text), env) == json.loads(os.path.expandvars(text))
-    finally:
-        os.environ.clear()
-        os.environ.update(old)
+    for k, v in env.items():
+        monkeypatch.setenv(k, v)
+    assert I.expand_vars(json.loads(text), env) == json.loads(os.path.expandvars(text))
 
 
 def test_cli_inline_expands_the_template(tmp_path, capsys, monkeypatch):
@@ -355,8 +358,11 @@ def test_cli_inline_expands_the_template(tmp_path, capsys, monkeypatch):
     assert I.main(["inline", str(tmpl), str(script), "--out", str(out), "--no-expand"]) == 0
     assert json.loads(out.read_text())["attributes"]["account"] == "${IRI_TEST_ACCT}"
     monkeypatch.setenv("IRI_TEST_ACCT", "p1")
-    assert I.main(["inline", str(tmpl), str(script), "--out", str(out)]) == 0
+    assert I.main(["inline", str(tmpl), str(script), "--out", str(out), "--export", "IRI_TEST_WORK",
+                   "--args", "a b"]) == 0
     spec = json.loads(out.read_text())
+    shipped = base64.b64decode(spec["arguments"][1].split("echo ")[1].split(" |")[0]).decode()
+    assert shipped == "#!/bin/bash\nexport IRI_TEST_WORK=/w\nset -- 'a b'\necho hi\n"
     assert spec["directory"] == "/w/logs" and spec["attributes"]["account"] == "p1"
     assert spec["arguments"][1].startswith("cd /w/logs && echo ") and spec["arguments"][1].endswith(
         "| base64 -d > /w/logs/s.sh && exec bash /w/logs/s.sh")

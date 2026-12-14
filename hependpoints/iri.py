@@ -292,15 +292,18 @@ def inline_spec(spec: Mapping[str, Any], body: str, name: str, args: Sequence[st
 
 
 _VAR = re.compile(r"\$\{([A-Za-z_][A-Za-z0-9_]*)\}")
+_OTHER = re.compile(r"\$\{(?![A-Za-z_][A-Za-z0-9_]*\})")      # ${ not starting a plain ${NAME} (e.g. ${X:-d})
 
 
 def expand_vars(spec: Any, env: Optional[Mapping[str, str]] = None) -> Any:
     """A copy of the job spec (or template) `spec` with every ``${NAME}`` in its string values replaced by
     ``env[NAME]`` (default os.environ), since the API expands no variables. Only the braced form is expanded, in
     values, never in keys; the values are substituted after the JSON is parsed, so a value with quotes or
-    backslashes cannot change its structure. EndpointError naming every variable that is unset or empty."""
+    backslashes cannot change its structure. EndpointError naming every variable that is unset or empty, and for any
+    other ``${`` form (``${X:-default}`` and the like are not supported, and the API would not expand them either)."""
     env = os.environ if env is None else env
     missing: List[str] = []
+    other: List[str] = []
 
     def sub(m):
         value = env.get(m.group(1))
@@ -311,6 +314,8 @@ def expand_vars(spec: Any, env: Optional[Mapping[str, str]] = None) -> Any:
 
     def walk(x):
         if isinstance(x, str):
+            if _OTHER.search(x):
+                other.append(x)
             return _VAR.sub(sub, x)
         if isinstance(x, list):
             return [walk(v) for v in x]
@@ -319,6 +324,8 @@ def expand_vars(spec: Any, env: Optional[Mapping[str, str]] = None) -> Any:
         return x
 
     out = walk(spec)
+    if other:
+        raise EndpointError(f"iri: the job spec uses an unsupported ${{...}} form (only ${{NAME}}): {other[0]!r}")
     if missing:
         names = ", ".join(sorted(set(missing)))
         raise EndpointError(f"iri: the job spec uses unset variables: {names} (set them, e.g. from your site file)")
