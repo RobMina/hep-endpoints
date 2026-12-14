@@ -37,7 +37,9 @@ Command line (``python -m hependpoints.iri``):
   wait <jobid> [maxsec]         polls state every 15 s until completed/failed/canceled or maxsec (default 280)
   cancel <jobid>                cancelJob
   cat <path> / ls <path>        view / ls on the storage resource (task polled until done)
-  inline <template.json> <script> --out FILE [--args ...] [--export NAME ...]   build an inline job spec
+  inline <template.json> <script> --out FILE [--args ...] [--export NAME ...] [--no-expand]
+                                build an inline job spec; ``${NAME}`` in the template's values is expanded from the
+                                environment first (:func:`expand_vars`; an unset or empty one is an error)
 """
 from __future__ import annotations
 
@@ -287,6 +289,40 @@ def inline_spec(spec: Mapping[str, Any], body: str, name: str, args: Sequence[st
     spec["arguments"] = ["-c", ("mkdir -p " + d + " && " if mkdir else "")
                          + f"cd {d} && echo {b64} | base64 -d > {dest} && exec bash {dest}"]
     return spec
+
+
+_VAR = re.compile(r"\$\{([A-Za-z_][A-Za-z0-9_]*)\}")
+
+
+def expand_vars(spec: Any, env: Optional[Mapping[str, str]] = None) -> Any:
+    """A copy of the job spec (or template) `spec` with every ``${NAME}`` in its string values replaced by
+    ``env[NAME]`` (default os.environ), since the API expands no variables. Only the braced form is expanded, in
+    values, never in keys; the values are substituted after the JSON is parsed, so a value with quotes or
+    backslashes cannot change its structure. EndpointError naming every variable that is unset or empty."""
+    env = os.environ if env is None else env
+    missing: List[str] = []
+
+    def sub(m):
+        value = env.get(m.group(1))
+        if not value:
+            missing.append(m.group(1))
+            return m.group(0)
+        return value
+
+    def walk(x):
+        if isinstance(x, str):
+            return _VAR.sub(sub, x)
+        if isinstance(x, list):
+            return [walk(v) for v in x]
+        if isinstance(x, dict):
+            return {k: walk(v) for k, v in x.items()}
+        return x
+
+    out = walk(spec)
+    if missing:
+        names = ", ".join(sorted(set(missing)))
+        raise EndpointError(f"iri: the job spec uses unset variables: {names} (set them, e.g. from your site file)")
+    return out
 
 
 def map_state(state: str, exit_code: Any = None) -> str:
@@ -569,6 +605,9 @@ def build_parser() -> argparse.ArgumentParser:
     i.add_argument("--args", nargs="*", default=[], help="positional arguments for the script")
     i.add_argument("--export", action="append", default=[], metavar="NAME",
                    help="export this variable's current value at the top of the shipped script (when set)")
+    i.add_argument("--no-expand", dest="expand", action="store_false",
+                   help="keep ${NAME} in the template's values (default: expand from the environment; unset ones "
+                        "are an error)")
     return p
 
 
@@ -576,6 +615,11 @@ def main(argv=None, client: Optional[IRIClient] = None) -> int:
     a = build_parser().parse_args(argv)
     if a.cmd == "inline":
         spec = json.loads(Path(a.template).read_text())
+        try:
+            spec = expand_vars(spec) if a.expand else spec
+        except EndpointError as exc:
+            print(f"error: {exc}", file=sys.stderr)
+            return 1
         exports = {n: os.environ[n] for n in a.export if os.environ.get(n)}
         out = inline_spec(spec, Path(a.script).read_text(), os.path.basename(a.script), a.args, exports)
         with open(a.out, "w") as f:

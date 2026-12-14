@@ -45,6 +45,11 @@ python -m hependpoints.iri ls PATH                                       # on th
 python -m hependpoints.iri cat PATH
 ```
 
+`inline` first expands `${NAME}` in the template's string values from the environment, because the API expands no
+variables (`expand_vars`: braced names only, values only, substituted after the JSON is parsed; an unset or empty
+variable is an error that names it; `--no-expand` keeps them). `--export NAME` adds `export NAME=<value>` at the top
+of the shipped script, and `--args` a `set --` line.
+
 Global options: `--api-url`, `--openapi`, `--compute`, `--storage` (else the variables). `submit` prints the
 launchJob answer as the facility sends it (JSON pretty-printed, which includes the job id), not just the id.
 
